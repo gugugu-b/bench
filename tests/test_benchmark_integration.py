@@ -1,6 +1,7 @@
 """离线验证工具选择、预热、接受率回退和最终文件之间的完整链路。"""
 
 import csv
+import json
 import os
 from pathlib import Path
 import stat
@@ -12,7 +13,7 @@ import unittest
 from unittest.mock import patch
 
 from bench_core import benchmark, config, runner
-from bench_core.bench_tools import VLLM_BENCH_DIRECT_SCRIPT, BenchRuntime
+from bench_core.bench_tools import VLLM_BENCH_DIRECT_SCRIPT, BenchRuntime, build_bench_command
 from bench_core.metrics import parse_prometheus_text
 
 
@@ -79,6 +80,87 @@ class BenchmarkIntegrationTests(unittest.TestCase):
                 'result.csv', 'sweep.csv', 3000, 100, '',
             )
 
+    def test_mtp_auto_detects_nested_server_args_and_collects_tokens(self):
+        for algorithm in ("EAGLE", "NEXTN", "MTP"):
+            args = {"speculative_algorithm": algorithm, "speculative_num_draft_tokens": 6,
+                    "speculative_num_steps": 5, "speculative_eagle_topk": 1}
+            with self.subTest(algorithm=algorithm), patch.object(config, "BENCH_TOOL", "sglang"), \
+                 patch("bench_core.bench_tools._request_json", return_value={"server_args": args}):
+                runtime = benchmark.initialize_bench_runtime()
+                cmd = build_bench_command(runtime, 16, 8, 1, "random", 2, 0, 1)
+                self.assertTrue(cmd[1].endswith("sglang_report.py"))
+                log = bench_output(cmd, "Accept length: 3")
+                _, _, m = self.formal(runtime, log)
+                self.assertEqual(m["spec_decode_accept_rate"], 40)
+                _, _, m = self.formal(runtime, log + "Bench spec tokens: 7/10 requests=2\n")
+                self.assertEqual(m["spec_decode_accept_rate"], 70)
+                self.assertEqual(m["spec_rate_source"], "request_tokens")
+
+    def test_dspark_native_subprocess_uses_weighted_final_counts(self):
+        runtime = BenchRuntime("sglang", "sglang", server_info={
+            "speculative_algorithm": "DSPARK", "speculative_num_draft_tokens": 6,
+        })
+        with patch.object(config, "SGLANG_BENCH_MODULE", "fake_native"), \
+             patch.object(config, "SGLANG_PYTHON", sys.executable):
+            cmd = build_bench_command(runtime, 16, 8, 1, "random", 2, 0, 1)
+        frames = [
+            {"meta_info": {"id": rid, "finish_reason": reason,
+                           "spec_accept_token_num": hits, "spec_draft_token_num": drafts,
+                           "cached_tokens": cached, "prompt_tokens": 16}}
+            for rid, reason, hits, drafts, cached in [
+                ("x", None, 5, 5, 16), ("x", "stop", 0, 5, 0),
+                ("x", "stop", 0, 5, 0), ("y", {"type": "length"}, 10, 15, 8),
+            ]
+        ]
+        # SGLang 0.5.23 使用新字段,旧版使用 spec_*_token_num。
+        meta = frames[-1]["meta_info"]
+        meta["spec_num_correct_drafts"] = meta.pop("spec_accept_token_num")
+        meta["spec_num_proposed_drafts"] = meta.pop("spec_draft_token_num")
+        (self.root / "fake_native.py").write_text(
+            "import json\n" + "".join(f"json.loads({json.dumps(f)!r})\n" for f in frames)
+            + f"print({bench_output(cmd)!r})\n"
+        )
+        log = subprocess.check_output(cmd, cwd=self.root, text=True)
+        _, _, metrics = self.formal(runtime, log)
+        self.assertEqual(metrics["spec_decode_accept_rate"], 50)
+        self.assertEqual(metrics["spec_rate_source"], "request_tokens")
+        self.assertEqual(metrics["prefix_cache_hit_rate"], 25)
+
+    def test_dspark_partial_metadata_falls_back_to_explicit_width(self):
+        runtime = BenchRuntime("sglang", "sglang", server_info={
+            "server_args": {"speculative_algorithm": "DSpark", "speculative_num_draft_tokens": 6},
+        })
+        cmd = ["--num-prompts", "2", "--max-concurrency", "1"]
+        log = bench_output(cmd, "Accept length: 3.5") + "Bench spec tokens: 1/5 requests=1\n"
+        _, _, metrics = self.formal(runtime, log)
+        self.assertEqual(metrics["spec_decode_accept_rate"], 50)
+        self.assertEqual(metrics["spec_rate_source"], "dspark_length_estimate")
+
+    def test_pc_ratio_list_separates_results_without_repeating_random(self):
+        case = dict(input_len=1024, output_len=1024, concurrency=[1], warmup_rounds=0,
+                    datasets=["random", "prefix_repetition"], pc_ratio=[0.5, 0.9, 0.5])
+        with patch.object(runner, "IO", [case]), \
+             patch.object(benchmark, "resolve_bench_runtime", return_value=BenchRuntime("sglang", "sglang")), \
+             patch.object(benchmark, "_scrape_metrics_snapshot", return_value=None), \
+             patch.object(benchmark, "_run_subprocess", side_effect=bench_output) as run:
+            runner.run_test_cases()
+        self.assertEqual(run.call_count, 3)
+        rows = self.read_csv(self.root / "bench" / "import_all_perf.csv")
+        self.assertEqual([row["pc_ratio"] for row in rows], ["", "0.5", "0.9"])
+        for ratio in ("0.5", "0.9"):
+            self.assertTrue(list(self.root.rglob(f"context_1024x1024_pc{ratio}_np1")))
+
+    def test_default_prefix_ratios_and_scalar_override(self):
+        case = dict(input_len=2048, output_len=1024, concurrency=[8], datasets=["prefix_repetition"])
+        self.assertEqual([c["pc_ratio"] for c in config.expand_cases([case])], [0.5, 0.95])
+        case["pc_ratio"] = 0.9
+        self.assertEqual([c["pc_ratio"] for c in config.expand_cases([case])], [0.9])
+
+    def test_invalid_pc_ratio_lists_fail_before_benchmark(self):
+        for ratios in ([], [0.5, 1.1], [-1, 0.9]):
+            with self.subTest(ratios=ratios), self.assertRaisesRegex(ValueError, "pc_ratio"):
+                list(config.expand_cases([{"pc_ratio": ratios}]))
+
     def test_sglang_run_warmup_is_excluded_and_all_exports_agree(self):
         runtime = BenchRuntime('sglang', 'sglang', 'auto', {
             'speculative_algorithm': 'EAGLE', 'speculative_num_draft_tokens': 4,
@@ -86,7 +168,7 @@ class BenchmarkIntegrationTests(unittest.TestCase):
         cases = [{
             'input_len': 16, 'output_len': 8, 'concurrency': [1, 2, 2],
             'num_prompts_ratio': 2, 'datasets': ['random', 'generated-shared-prefix'],
-            'warmup_rounds': 1,
+            'warmup_rounds': 1, 'pc_ratio': 0.9,
         }]
         commands = []
 
@@ -142,6 +224,9 @@ class BenchmarkIntegrationTests(unittest.TestCase):
             runtime = benchmark.initialize_bench_runtime()
         cmd = ['--num-prompts', '2', '--max-concurrency', '1']
         _, _, metrics = self.formal(runtime, bench_output(cmd))
+        self.assertEqual(metrics['spec_decode_accept_rate'], '')
+        with patch.object(config, 'SGLANG_SPECULATIVE_NUM_DRAFT_TOKENS', 4):
+            _, _, metrics = self.formal(runtime, bench_output(cmd))
         self.assertEqual(metrics['spec_decode_accept_rate'], 58.0)
         self.assertEqual(metrics['spec_rate_source'], 'bench_accept_length')
 
@@ -175,7 +260,9 @@ class BenchmarkIntegrationTests(unittest.TestCase):
         after = parse_prometheus_text('sglang:spec_accept_rate 0.99')
         cmd = ['--num-prompts', '2', '--max-concurrency', '1']
         _, _, metrics = self.formal(
-            BenchRuntime('sglang', 'sglang'), bench_output(cmd), (before, after),
+            BenchRuntime('sglang', 'sglang', server_info={
+                'speculative_algorithm': 'EAGLE', 'speculative_num_draft_tokens': 4,
+            }), bench_output(cmd), (before, after),
         )
         self.assertEqual(metrics['spec_decode_accept_rate'], 58.0)
         self.assertEqual(metrics['spec_rate_source'], 'bench_accept_length')
@@ -213,6 +300,35 @@ class BenchmarkIntegrationTests(unittest.TestCase):
         self.assertEqual(metrics['spec_decode_accept_rate'], '')
         self.assertEqual(metrics['spec_rate_source'], '')
         self.assertEqual(metrics['spec_accept_length'], '')
+
+    def test_gsp_tokenize_prompt_warning_preserves_failure(self):
+        runtime = benchmark.initialize_bench_runtime(BenchRuntime("sglang", "sglang"))
+        cmd = build_bench_command(runtime, 1024, 128, 8, "prefix_repetition", 8, 0.9, 1)
+        for output in (
+            "bench_serving.py: error: unrecognized arguments: --tokenize-prompt",
+            '    assert not getattr(args, "tokenize_prompt", False)\nAssertionError',
+            "    assert not tokenize_prompt\nAssertionError",
+        ):
+            error = subprocess.CalledProcessError(1, cmd, output=output)
+            with self.subTest(output=output), patch.object(
+                benchmark, "_run_subprocess", side_effect=error,
+            ) as run, self.assertLogs(level="WARNING") as logs:
+                with self.assertRaises(subprocess.CalledProcessError):
+                    benchmark._run_bench_command_with_fallback(cmd)
+                run.assert_called_once_with(cmd)
+                self.assertIn("不支持在 generated-shared-prefix 数据集使用 --tokenize-prompt", logs.output[0])
+
+    def test_gsp_other_cli_errors_do_not_trigger_warning(self):
+        runtime = benchmark.initialize_bench_runtime(BenchRuntime("sglang", "sglang"))
+        cmd = build_bench_command(runtime, 1024, 128, 8, "prefix_repetition", 8, 0.9, 1)
+        error = subprocess.CalledProcessError(
+            2, cmd, output="usage: bench [--tokenize-prompt]\nerror: unrecognized arguments: --other",
+        )
+        with patch.object(benchmark, "_run_subprocess", side_effect=error), \
+             patch.object(benchmark.logging, "warning") as warning:
+            with self.assertRaises(subprocess.CalledProcessError):
+                benchmark._run_bench_command_with_fallback(cmd)
+            warning.assert_not_called()
 
     def test_invalid_dataset_fails_before_any_benchmark(self):
         with patch.object(runner, 'IO', [{

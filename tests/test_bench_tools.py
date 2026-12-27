@@ -101,6 +101,21 @@ class BenchToolsTest(unittest.TestCase):
         self.assertEqual(self.value(command, "--gsp-range-ratio"), "1")
         self.assertEqual(command, self.build("sglang", "generated-shared-prefix"))
 
+    def test_native_gsp_sends_exact_token_counts(self):
+        for ratio, prefix in ((0, 0), (0.1, 103), (0.9, 922), (1, 1024)):
+            with self.subTest(ratio=ratio):
+                command = self.build("sglang", "prefix_repetition", pc_ratio=ratio)
+                self.assertEqual(command.count("--tokenize-prompt"), 1)
+                self.assertEqual(self.value(command, "--gsp-system-prompt-len"), str(prefix))
+                self.assertEqual(self.value(command, "--gsp-question-len"), str(1024 - prefix))
+
+    def test_gsp_token_ids_require_sglang_backend(self):
+        for backend in ("sglang-native", "vllm"):
+            with self.subTest(backend=backend), patch.object(config, "SGLANG_BACKEND", backend):
+                command = self.build("sglang", "generated-shared-prefix", pc_ratio=0.1)
+                self.assertNotIn("--tokenize-prompt", command)
+                self.assertEqual(self.value(command, "--gsp-question-len"), "922")
+
     def test_sglang_gsp_does_not_silently_change_total_requests(self):
         with self.assertRaisesRegex(ValueError, "请求数 12.*num_prefixes=5"):
             self.build("sglang", "prefix_repetition", num_prefixes=5)

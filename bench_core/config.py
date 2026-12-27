@@ -1,106 +1,204 @@
-"""配置常量 - 测试用例、数据集、请求数比例、CSV 表头、正则模式。
-
-固定并发点扫描模式:所有要测的并发值都在 IO 里显式写好,不再做自适应搜索。
-"""
+"""压测配置。切换环境时先检查模型、服务地址、日志目录和压测客户端。"""
 
 import math
 import sys
 from datetime import datetime
 
-# ============================================================
-# 版本号
-# ============================================================
-VERSION = "v1.4.1"
+VERSION = "v1.5.0"
 
 # ============================================================
-# 环境配置(被测服务 + perf_log 输出,切换环境改这里)
+# 1. 模型与被测服务
 # ============================================================
-HOST = "0.0.0.0"
-PORT = "30000"
-BACKEND = "vllm"                  # vLLM bench 的请求协议,不是压测工具选择
-BENCH_TOOL = "vllm"               # 压测工具: vllm / sglang
-AUTO_SELECT_BENCH = False          # 开启后按服务端类型选择同名工具;识别失败回退 BENCH_TOOL
-BENCH_DETECT_TIMEOUT = 3           # 单个只读识别请求的超时(秒),与指标抓取开关独立
-VLLM_PYTHON = sys.executable       # vLLM 直调回退使用的 Python,可指定另一环境的绝对路径
-VLLM_BENCH_MODE = "auto"           # vLLM 启动方式: auto(优先 CLI,导入失败回退直调) / cli / direct
-SGLANG_PYTHON = sys.executable      # SGLang 所在 Python,可指定另一环境的绝对路径
-SGLANG_BENCH_MODULE = "sglang.bench_serving"  # 也可改为 sglang.benchmark.serving
-SGLANG_BACKEND = "sglang"          # SGLang bench 的请求协议(原生 /generate)
-# 服务端 /server_info 的投机参数优先;读取不到时用这里的手工配置换算 Accept length。
-# 对当前 EAGLE / steps=3 / topk=1 / draft-tokens=4: 接受率=(length-1)/3。
-SGLANG_SPECULATIVE_NUM_DRAFT_TOKENS = 4
-SGLANG_SPECULATIVE_NUM_STEPS = 3
-SERVED_MODEL_NAME = "DeepSeek-V4-Flash-Channel-FP8-w8a8"
-MODEL = "/data/model/DeepSeek-V4-Flash-Channel-FP8-w8a8"
+SERVED_MODEL_NAME = "DeepSeek-V4.1-Flash-1214-Channel-INT4-w4a8"  # /v1/models 返回的模型名
+MODEL = f"/data3/model/{SERVED_MODEL_NAME}"  # 压测客户端可访问的模型和分词器路径
+HOST = "127.0.0.1"
+PORT = "30000"  # 直连 SGLang 原生服务
+
+# ============================================================
+# 2. 压测日志与结果位置（相对运行目录）
+# ============================================================
+PERF_LOG_DIR = "./bench/perf_log"  # 每个并发点的命令、指标和原始输出
+PERF_MODEL_NAME = SERVED_MODEL_NAME
+# 汇总 CSV 位于 ./bench/，每次运行的明细位于 ./bench/log/<时间戳>/。
+# 服务端进程日志由服务启动方式决定，压测脚本不修改其位置。
+
+# ============================================================
+# 3. 压测客户端
+# ============================================================
+BENCH_TOOL = "sglang"       # 手动选择 sglang 或 vllm
+AUTO_SELECT_BENCH = False   # True 时自动识别服务，识别失败时使用 BENCH_TOOL
+BENCH_DETECT_TIMEOUT = 3    # 单次服务识别超时（秒）
+
+# SGLang 客户端
+SGLANG_BACKEND = "sglang"   # 原生 /generate 接口
+SGLANG_PYTHON = sys.executable
+SGLANG_BENCH_MODULE = "sglang.bench_serving"  # 也可用 sglang.benchmark.serving
+
+# vLLM 客户端
+BACKEND = "vllm"            # vLLM bench 的请求协议
+VLLM_PYTHON = sys.executable
+VLLM_BENCH_MODE = "auto"    # auto 优先 CLI，导入失败时直调。也可指定 cli 或 direct
+PERCENTILE_METRICS = "ttft,tpot,itl,e2el"
+
+# ============================================================
+# 4. 数据集、请求和预热
+# ============================================================
+DATASET_MODES = ["random", "prefix_repetition"]  # IO 中的 datasets 优先
+PREFIX_REPETITION_PC_RATIO = [0.5, 0.95]         # 每个共享前缀比例单独测试
+PREFIX_REPETITION_NUM_PREFIXES = 1               # 共享前缀组数
+NUM_PROMPTS_RATIO = 2       # 默认请求数为并发数的倍数，当前 IO 逐项指定为 3
+TEMPERATURE = 0
 IGNORE_EOS = "--ignore-eos"
-TEMPERATURE = 0                    # bench serve 采样温度(random / prefix_repetition 两种模式共用)
-PERCENTILE_METRICS = "ttft,tpot,itl,e2el"  # --percentile-metrics,e2el 为端到端时延
 
-# perf_log 相关
-PERF_LOG_DIR = "./bench/perf_log"
-PERF_MODEL_NAME = "DeepSeek-V4-Flash-Channel-FP8-w8a8"  # 与 SERVED_MODEL_NAME 一致
-
-# 数据集模式: random / prefix_repetition;SGLang 分别映射为 random-ids / generated-shared-prefix
-# 也支持直接填写 random-ids / generated-shared-prefix,切换工具时按场景映射
-# 用例可用 datasets 字段指定自己要跑的数据集列表,不填的用例用这里的全局默认
-DATASET_MODES = ["random", "prefix_repetition"]
-
-# 请求数 : 并发数 的全局默认比例(1:2 / 1:3 就填 2 / 3)
-# 单个用例可以用 num_prompts_ratio 覆盖它
-NUM_PROMPTS_RATIO = 2
-
-# 某并发点已突破阈值时,是否提前结束该组合剩余的并发点
-# False = 跑满配置的所有并发点(推荐,数据更完整); True = 一旦超阈值就停止本组合
-STOP_ON_BREACH = False
+ENABLE_DOUBLE_RUN = True    # 正式测试前使用相同命令预热
+WARMUP_ROUNDS = {"random": 1, "prefix_repetition": 1}  # 也可统一设为整数，0 表示不预热
 
 # ============================================================
-# 测试用例(固定输入输出组合 + 各自独立的并发列表)
+# 5. 性能阈值与测试用例
 # ============================================================
-# 字段说明:
-#   input_len        必填, 输入长度
-#   output_len       必填, 输出长度
-#   concurrency     必填, 该组合要跑的并发点列表(可任意增删调整); 写单个 int 等价于 [int]
-#   num_prompts_ratio 可选, 请求数:并发数 比例, 不填用全局 NUM_PROMPTS_RATIO
-#   ttft_max        可选, TTFT 阈值(ms), 不填用 DEFAULT_TTFT_MAX
-#   tpot_max        可选, TPOT 阈值(ms), 不填用 DEFAULT_TPOT_MAX
-#   pc_ratio        可选, prefix_repetition 模式下 prefix 在输入长度中的占比, 不填用 PREFIX_REPETITION_PC_RATIO
-#   num_prefixes    可选, prefix_repetition 模式的前缀数, 不填用 PREFIX_REPETITION_NUM_PREFIXES
-#   datasets        可选, 该用例要跑的数据集列表, 不填用全局 DATASET_MODES
-#   warmup_rounds   可选, 预热轮数(int 或 {dataset: 轮数}), 不填用全局 WARMUP_ROUNDS
-DEFAULT_TTFT_MAX = 3000
-DEFAULT_TPOT_MAX = 100
+TTFT_LABEL = "Mean TTFT"    # 可选 Mean / Median / P99
+TPOT_LABEL = "Mean TPOT"
+DEFAULT_TTFT_MAX = 3000     # 毫秒
+DEFAULT_TPOT_MAX = 100      # 毫秒
+STOP_ON_BREACH = False      # True 时遇到超阈值的并发点就结束当前组合
 
+# 每项必填 input_len、output_len、concurrency（单值或列表）。
+# 可用 datasets、num_prompts_ratio、ttft_max、tpot_max、warmup_rounds 覆盖默认值。
+# 共享前缀用例还可设置 pc_ratio（单值或列表）和 num_prefixes。
 IO = [
     {
         "input_len": 1024,
         "output_len": 1024,
-        "concurrency": [1, 4, 8, 16, 32, 64, 128],
-        "num_prompts_ratio": 3,   # 请求数 = 并发 × 3
+        "concurrency": [1, 4, 8, 16, 32, 64],
+        "num_prompts_ratio": 3,
         "ttft_max": 3000,
         "tpot_max": 100,
-        "pc_ratio": 0.1,          # prefix 占输入长度的 10%
         "datasets": ["prefix_repetition"],
     },
     {
-        "input_len": 1024,
+        "input_len": 2048,
         "output_len": 1024,
-        "concurrency": [1, 4, 8, 16, 32, 64, 128],
-        "num_prompts_ratio": 3,   # 请求数 = 并发 × 3
+        "concurrency": [1, 4, 8, 16, 32, 64],
+        "num_prompts_ratio": 3,
         "ttft_max": 3000,
         "tpot_max": 100,
-        "pc_ratio": 0.9,          # prefix 占输入长度的 90%
+        "datasets": ["prefix_repetition"],
+    },
+    {
+        "input_len": 4096,
+        "output_len": 1024,
+        "concurrency": [1, 4, 8, 16, 32, 64],
+        "num_prompts_ratio": 3,
+        "ttft_max": 3000,
+        "tpot_max": 100,
         "datasets": ["prefix_repetition"],
     },
     {
         "input_len": 8192,
         "output_len": 1024,
-        "concurrency": [1, 4, 8, 16, 32],
-        "num_prompts_ratio": 2,   # 请求数 = 并发 × 2
+        "concurrency": [1, 4, 8, 16, 32, 64],
+        "num_prompts_ratio": 3,
         "ttft_max": 3000,
         "tpot_max": 100,
-        "datasets": ["random", "prefix_repetition"],
+        "datasets": ["prefix_repetition"],
+    },
+    {
+        "input_len": 16384,
+        "output_len": 1024,
+        "concurrency": [1, 4, 8, 16, 32, 64],
+        "num_prompts_ratio": 3,
+        "ttft_max": 3000,
+        "tpot_max": 100,
+        "datasets": ["prefix_repetition"],
+    },
+    {
+        "input_len": 32768,
+        "output_len": 1024,
+        "concurrency": [1, 4, 8, 16, 32, 64],
+        "num_prompts_ratio": 3,
+        "ttft_max": 3000,
+        "tpot_max": 100,
+        "datasets": ["prefix_repetition"],
+    },
+    {
+        "input_len": 65536,
+        "output_len": 1024,
+        "concurrency": [1, 4, 8, 16, 32],
+        "num_prompts_ratio": 3,
+        "ttft_max": 3000,
+        "tpot_max": 100,
+        "datasets": ["prefix_repetition"],
+    },
+    {
+        "input_len": 131072,
+        "output_len": 1024,
+        "concurrency": [1, 4, 8, 16],
+        "num_prompts_ratio": 3,
+        "ttft_max": 3000,
+        "tpot_max": 100,
+        "datasets": ["prefix_repetition"],
+    },
+    {
+        "input_len": 262144,
+        "output_len": 1024,
+        "concurrency": [1, 4, 8],
+        "num_prompts_ratio": 3,
+        "ttft_max": 3000,
+        "tpot_max": 100,
+        "datasets": ["prefix_repetition"],
     },
 ]
+
+
+# ============================================================
+# 6. 运行超时与重试（时间单位为秒）
+# ============================================================
+SUBPROCESS_TIMEOUT = 3600
+POST_TEST_SLEEP = 2
+MAX_RETRIES = 2
+RETRY_SLEEP = 2
+BENCH_MAX_ERRORS = MAX_RETRIES + 1  # 连续失败上限
+
+# ============================================================
+# 7. 指标采集与投机解码
+# ============================================================
+ENABLE_METRICS_SCRAPE = True
+METRICS_SCRAPE_PATH = "/metrics"
+METRICS_SCRAPE_TIMEOUT = 5     # 单次抓取超时（秒）
+SPEC_RATE_SAMPLE_INTERVAL = 5  # SGLang 短窗口接受率的采样间隔（秒）
+
+# auto 对 DSPARK、EAGLE、NEXTN、MTP 自动采集原生请求计数，True 强制开启，False 关闭。
+SGLANG_REQUEST_REPORT = "auto"
+# 优先读取服务端投机参数，只有需要手工估算且服务端未提供参数时才填写。
+SGLANG_SPECULATIVE_NUM_DRAFT_TOKENS = None
+SGLANG_SPECULATIVE_NUM_STEPS = None
+
+# ============================================================
+# 8. 内部常量与用例处理（通常无需修改）
+# ============================================================
+DATASET_NAME = "random"
+PREFIX_REPETITION_DATASET_NAME = "prefix_repetition"
+
+# 脚本启动时间戳(模块加载时取同一个时刻,全包共享);微秒避免同秒启动的运行重名。
+_SCRIPT_STARTED_AT = datetime.now()
+SCRIPT_START_TIME = _SCRIPT_STARTED_AT.strftime("%H%M%S")
+SCRIPT_START_DATE = _SCRIPT_STARTED_AT.strftime("%Y%m%d")
+SCRIPT_START_STAMP = _SCRIPT_STARTED_AT.strftime("%Y%m%d_%H%M%S_%f")
+
+def expand_cases(cases):
+    """按配置顺序展开共享前缀比例，非前缀数据集每条用例只跑一次。"""
+    for case in cases:
+        ratios = case.get("pc_ratio", PREFIX_REPETITION_PC_RATIO)
+        if not isinstance(ratios, (list, tuple)):
+            ratios = [ratios]
+        if not ratios:
+            raise ValueError("pc_ratio 列表不能为空")
+        ratios = list(dict.fromkeys(float(r) for r in ratios))
+        if not all(0 <= r <= 1 for r in ratios):
+            raise ValueError("pc_ratio 必须在 [0, 1] 内")
+        for dataset in case.get("datasets") or DATASET_MODES:
+            for ratio in ratios if is_prefix_dataset(dataset) else ratios[:1]:
+                yield resolve_case(dict(case, datasets=[dataset], pc_ratio=ratio))
 
 
 def resolve_case(case: dict) -> dict:
@@ -115,7 +213,7 @@ def resolve_case(case: dict) -> dict:
         "num_prompts_ratio": float(case.get("num_prompts_ratio") or NUM_PROMPTS_RATIO),
         "ttft_max": float(case.get("ttft_max", DEFAULT_TTFT_MAX)),
         "tpot_max": float(case.get("tpot_max", DEFAULT_TPOT_MAX)),
-        "pc_ratio": float(case.get("pc_ratio", PREFIX_REPETITION_PC_RATIO)),
+        "pc_ratio": case.get("pc_ratio", PREFIX_REPETITION_PC_RATIO),
         "num_prefixes": int(case.get("num_prefixes", PREFIX_REPETITION_NUM_PREFIXES)),
         "datasets": list(case.get("datasets") or DATASET_MODES),
         "warmup_rounds": case.get("warmup_rounds"),
@@ -178,53 +276,6 @@ def resolve_warmup_rounds(case_rounds, dataset: str) -> int:
             return int(cfg)
     return 1
 
-
-# 脚本启动时间戳(模块加载时取同一个时刻,全包共享);微秒避免同秒启动的运行重名。
-_SCRIPT_STARTED_AT = datetime.now()
-SCRIPT_START_TIME = _SCRIPT_STARTED_AT.strftime("%H%M%S")
-SCRIPT_START_DATE = _SCRIPT_STARTED_AT.strftime("%Y%m%d")
-SCRIPT_START_STAMP = _SCRIPT_STARTED_AT.strftime("%Y%m%d_%H%M%S_%f")
-
-# TTFT/TPOT 标签:可选 "Mean TTFT" / "Median TTFT" / "P99 TTFT" 等
-TTFT_LABEL = "Mean TTFT"
-TPOT_LABEL = "Mean TPOT"
-
-# ============================================================
-# 数据集参数
-# ============================================================
-DATASET_NAME = "random"                              # random 模式 --dataset-name
-PREFIX_REPETITION_DATASET_NAME = "prefix_repetition"  # 前缀重复模式 --dataset-name
-PREFIX_REPETITION_PC_RATIO = 0.9                     # prefix 在输入长度中的占比
-PREFIX_REPETITION_NUM_PREFIXES = 1
-
-# ============================================================
-# 执行参数
-# ============================================================
-MAX_RETRIES = 2                    # 单次测试失败后的重试次数
-BENCH_MAX_ERRORS = MAX_RETRIES + 1  # 子进程连续失败上限,超出则抛 BenchmarkError
-ENABLE_DOUBLE_RUN = True            # 开启预热:正式测试前先用相同命令预热若干轮
-
-# 预热轮数(仅 ENABLE_DOUBLE_RUN=True 时生效)
-# 可为 int(所有数据集统一轮数)或 dict(按数据集指定,未列出的数据集回退 1 轮),如:
-#   WARMUP_ROUNDS = 1
-#   WARMUP_ROUNDS = {"random": 1, "prefix_repetition": 4}
-# 用例级可用 warmup_rounds 字段覆盖,写法相同;填 0 表示该场景不预热
-WARMUP_ROUNDS = {"random": 1, "prefix_repetition": 1}
-
-# 运行时参数
-SUBPROCESS_TIMEOUT = 3600       # vllm bench serve 子进程超时(秒)
-POST_TEST_SLEEP = 2             # 单次测试后等待(秒)
-
-# 从被测服务的 Prometheus /metrics 抓取指标(vLLM API server 默认在同一 host:port 暴露),
-# 用正式测试前后快照的差值计算 prefix cache 命中率与投机采样接受率;
-# 抓取失败只告警一次,不影响测试,对应列留空
-ENABLE_METRICS_SCRAPE = True    # 是否抓取 /metrics
-METRICS_SCRAPE_PATH = "/metrics"  # 抓取路径
-METRICS_SCRAPE_TIMEOUT = 5      # 抓取超时(秒)
-# SGLang spec_accept_rate 为短窗口服务端 Gauge,须在正式测试进行中按该间隔(秒)
-# 定时采样取平均;测试结束排空阶段的单次快照会退化为尾部瞬时值(不可靠)
-SPEC_RATE_SAMPLE_INTERVAL = 5   # SGLang 投机采样接受率采样间隔(秒)
-RETRY_SLEEP = 2                 # 失败重试间隔(秒)
 
 # ============================================================
 # CSV 表头

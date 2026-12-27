@@ -58,6 +58,12 @@ def _extract_all_metrics(output_str: str) -> dict:
             if display not in _warned_metrics:
                 logging.warning(f"提取 {display} 失败: {e}")
                 _warned_metrics.add(display)
+    for name, hits, total, count in re.findall(
+        r"^Bench (spec|cache) tokens: (\d+)/(\d+) requests=(\d+)$", output_str, re.MULTILINE
+    ):
+        hits, total, count = int(hits), int(total), int(count)
+        if count == metrics["successful_requests"] > 0 and total > 0 and 0 <= hits <= total:
+            metrics[f"request_{name}_rate"] = round(100 * hits / total, 2)
     return metrics
 
 
@@ -89,6 +95,9 @@ def _finite_number(value):
     return value if math.isfinite(value) else None
 
 
+MTP_ALGORITHMS = {"EAGLE", "NEXTN", "MTP"}
+
+
 def _spec_server_config(server_info):
     """统一普通服务、server_args 嵌套与 PD decode 服务的启动参数。"""
     if not isinstance(server_info, dict):
@@ -105,13 +114,17 @@ def _spec_server_config(server_info):
 
 def select_spec_accept_rate(metrics: dict, tool: str, server_engine: str,
                             server_info=None):
-    """优先取 bench 的接受率,其次从 SGLang bench 接受长度换算。
+    """优先取请求级计数,其次取 bench 接受率或从 SGLang 接受长度换算。
+
+    DSPARK 仅按服务端给出的验证宽度估算,不使用 EAGLE 手工默认值。
 
     EAGLE 接受长度包括每轮一个非草稿 token。固定草稿数时,接受率为
     (length - 1) / (num_draft_tokens - 1);无草稿数配置时分母使用 steps。
     返回 (百分数, 来源);无可用日志值返回 ('', ''),由调用方回退 /metrics。
     保留 bench 本身的统计范围,不将累计日志值声称为本轮独立统计。
     """
+    if tool == "sglang" and "request_spec_rate" in metrics:
+        return metrics["request_spec_rate"], "request_tokens"
     rate = _finite_number(metrics.get('spec_accept_rate'))
     if rate is not None and 0 <= rate <= 100:
         return round(rate, 2), "bench_acceptance_rate"
@@ -122,10 +135,19 @@ def select_spec_accept_rate(metrics: dict, tool: str, server_engine: str,
         return "", ""
 
     server_config = _spec_server_config(server_info)
-    if "speculative_algorithm" in server_config:
-        algorithm = str(server_config["speculative_algorithm"]).upper()
-        if algorithm != "EAGLE":
+    algorithm = str(server_config.get("speculative_algorithm", "")).upper()
+    if server_config.get("speculative_adaptive"):
+        return "", ""
+    if algorithm == "DSPARK":
+        width = _finite_number(server_config.get("speculative_num_draft_tokens"))
+        if width is None or not width.is_integer() or width <= 1 or length > width:
             return "", ""
+        return round(100 * (length - 1) / (width - 1), 2), "dspark_length_estimate"
+    if config.SGLANG_REQUEST_REPORT is True and not algorithm:
+        # 强制采集常用于网关未透传算法的情况,避免套用默认 EAGLE 宽度。
+        return "", ""
+    if "speculative_algorithm" in server_config and algorithm not in MTP_ALGORITHMS:
+        return "", ""
 
     draft_key = "speculative_num_draft_tokens"
     steps_key = "speculative_num_steps"
@@ -143,6 +165,8 @@ def select_spec_accept_rate(metrics: dict, tool: str, server_engine: str,
             return "", ""
         denominator = draft - 1
     else:
+        if server_config.get("speculative_eagle_topk") not in (None, 1, "1"):
+            return "", ""
         denominator = _finite_number(steps_raw)
         if denominator is None or denominator <= 0 or not denominator.is_integer():
             return "", ""

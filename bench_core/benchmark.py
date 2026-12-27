@@ -39,12 +39,14 @@ from .bench_tools import (
     build_bench_command,
     can_fallback_vllm_cli,
     resolve_bench_runtime,
+    rejects_gsp_tokenize_prompt,
     summarize_cli_error,
     to_vllm_direct_command,
 )
 from .csv_io import write_to_csv
 from .metrics import (
     _detect_backend,
+    _spec_server_config,
     _extract_all_metrics,
     compute_metrics_rates,
     scrape_prometheus_metrics,
@@ -82,6 +84,13 @@ def initialize_bench_runtime(runtime: BenchRuntime = None) -> BenchRuntime:
         _bench_runtime.tool, _bench_runtime.server_engine or "未知", _bench_runtime.selection,
         launcher_info,
     )
+    if _bench_runtime.tool == "sglang":
+        args = _spec_server_config(_bench_runtime.server_info)
+        logging.info(
+            "SGLang 服务端投机参数: algorithm=%s, num_draft_tokens=%s, num_steps=%s, topk=%s",
+            *(args.get("speculative_" + key) for key in
+              ("algorithm", "num_draft_tokens", "num_steps", "eagle_topk")),
+        )
     return _bench_runtime
 
 
@@ -215,6 +224,13 @@ def _run_bench_command_with_fallback(cmd):
         return _run_subprocess(cmd), cmd
     except (subprocess.CalledProcessError, FileNotFoundError) as e:
         runtime = get_bench_runtime()
+        if runtime.tool == "sglang" and rejects_gsp_tokenize_prompt(cmd, e):
+            logging.warning(
+                "当前 SGLang bench 不支持在 generated-shared-prefix 数据集使用 "
+                "--tokenize-prompt。请升级压测客户端至支持该功能的版本。"
+                "为保证输入 token 长度准确，本次未自动切换为文本模式。"
+            )
+            raise
         if not can_fallback_vllm_cli(runtime, cmd, e):
             raise
         reason = summarize_cli_error(e)
@@ -314,7 +330,7 @@ def _formal_test_with_scrape(cmd, input_len, output_len, concurrency, num_prompt
         cache_rate, spec_rate = compute_metrics_rates(
             before, after, spec_snapshots,
         )
-        metrics['prefix_cache_hit_rate'] = cache_rate
+        metrics['prefix_cache_hit_rate'] = metrics.get('request_cache_rate', cache_rate)
         server_engine = runtime.server_engine or _detect_backend(after) or _detect_backend(before)
         bench_rate, source = select_spec_accept_rate(
             metrics, runtime.tool, server_engine, runtime.server_info,

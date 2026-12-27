@@ -11,6 +11,7 @@ import urllib.request
 from dataclasses import dataclass, field
 
 from . import config
+from .metrics import MTP_ALGORITHMS, _spec_server_config
 
 
 @dataclass
@@ -97,6 +98,22 @@ def _error_output_text(error: Exception) -> str:
     if isinstance(output, bytes):
         output = output.decode("utf-8", errors="replace")
     return _ANSI_ESCAPE_RE.sub("", str(output))
+
+
+def rejects_gsp_tokenize_prompt(cmd: list, error: Exception) -> bool:
+    """识别 CLI 缺少参数及旧版 GSP 在构建数据集时拒绝 token IDs 的情况。"""
+    if "--tokenize-prompt" not in cmd or "generated-shared-prefix" not in cmd:
+        return False
+    output = _error_output_text(error)
+    if re.search(
+        r"(?:unrecognized arguments?|unknown (?:argument|option)|no such option)"
+        r"[^\n]*--tokenize-prompt(?![\w-])", output, re.IGNORECASE,
+    ):
+        return True
+    return "AssertionError" in output and bool(re.search(
+        r"""assert\s+not\s+(?:getattr\(args,\s*['"]tokenize_prompt['"]|(?:args\.)?tokenize_prompt\b)""",
+        output,
+    ))
 
 
 def should_fallback_vllm_cli(error: Exception) -> bool:
@@ -192,10 +209,13 @@ def _load_sglang_server_info() -> dict:
         if isinstance(decode, list) and decode and isinstance(decode[0], dict):
             value = decode[0]
         # 单独的 version/model 字段不构成 SGLang 身份证据。
-        if "internal_states" in value or (
-            "model_path" in value
-            and any(key in value for key in ("speculative_algorithm", "tp_size", "dp_size"))
-        ):
+        args = _spec_server_config(value)
+        if "internal_states" in args or (
+            "model_path" in args
+            and any(key in args for key in ("speculative_algorithm", "tp_size", "dp_size"))
+        ) or ("speculative_algorithm" in args and any(
+            key in args for key in ("speculative_num_draft_tokens", "speculative_num_steps")
+        )):
             return value
     return {}
 
@@ -249,9 +269,10 @@ def build_bench_command(runtime: BenchRuntime, input_len: int, output_len: int,
             raise ValueError(f"pc_ratio 必须在 [0, 1] 内: {pc_ratio}")
         if num_prefixes <= 0:
             raise ValueError(f"num_prefixes 必须大于 0: {num_prefixes}")
-        # 与既有 vLLM 命令保持相同的两段取整规则。
+        # 原生 GSP 直接拼接 token IDs，其余模式保留原有分段取整规则。
         prefix_len = math.ceil(input_len * pc_ratio)
-        suffix_len = math.ceil(input_len * (1 - pc_ratio))
+        tokenize_gsp = tool == "sglang" and config.SGLANG_BACKEND == "sglang"
+        suffix_len = input_len - prefix_len if tokenize_gsp else math.ceil(input_len * (1 - pc_ratio))
 
     if tool == "vllm":
         command = vllm_bench_prefix(runtime.vllm_launcher) + [
@@ -300,6 +321,12 @@ def build_bench_command(runtime: BenchRuntime, input_len: int, output_len: int,
         "--output-file", os.devnull,
         "--dataset-name", selected_dataset,
     ]
+    algorithm = _spec_server_config(runtime.server_info).get("speculative_algorithm")
+    report = config.SGLANG_REQUEST_REPORT
+    if config.SGLANG_BACKEND in ("sglang", "sglang-native") and (
+        report is True or (report == "auto" and str(algorithm).upper() in MTP_ALGORITHMS | {"DSPARK"})
+    ):
+        command[1] = os.path.join(os.path.dirname(os.path.abspath(__file__)), "sglang_report.py")
     if not config.IGNORE_EOS:
         command.append("--disable-ignore-eos")
     if config.SGLANG_BACKEND not in ("sglang", "sglang-native"):
@@ -311,6 +338,8 @@ def build_bench_command(runtime: BenchRuntime, input_len: int, output_len: int,
                 f"generated-shared-prefix 请求数 {num_prompts} 必须能被前缀组数 "
                 f"num_prefixes={num_prefixes} 整除"
             )
+        if tokenize_gsp:
+            command.append("--tokenize-prompt")
         command += [
             "--gsp-num-groups", str(num_prefixes),
             "--gsp-prompts-per-group", str(num_prompts // num_prefixes),

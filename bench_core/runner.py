@@ -19,7 +19,7 @@ from .config import (
     VERSION,
     compute_num_prompts,
     dataset_prefix_fields,
-    resolve_case,
+    expand_cases,
     resolve_warmup_rounds,
 )
 from .csv_io import get_base_filename
@@ -138,7 +138,7 @@ def run_test_cases():
     summary_results = []
     sweeps = []
 
-    cases = [resolve_case(c) for c in IO]
+    cases = list(expand_cases(IO))
     runtime = initialize_bench_runtime()
     # 提前校验所有命令参数,避免未知数据集/GSP 组数等配置错误跑到中途才发现。
     for case in cases:
