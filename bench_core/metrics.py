@@ -58,6 +58,19 @@ def _extract_all_metrics(output_str: str) -> dict:
             if display not in _warned_metrics:
                 logging.warning(f"提取 {display} 失败: {e}")
                 _warned_metrics.add(display)
+    # 原生报告的百分比只显示一位小数，优先按成功请求的 token 总数计算。
+    report = re.search(r"^-+Cache Hit Details-+[ \t]*\r?$", output_str, re.MULTILINE)
+    if report:
+        detail = output_str[report.end():]
+        counts = dict(re.findall(r"^Total (prompt|cached) tokens:\s*(\d+)[ \t]*\r?$", detail, re.MULTILINE))
+        total = int(counts.get("prompt", 0))
+        hits = int(counts.get("cached", -1))
+        if total > 0 and 0 <= hits <= total:
+            metrics["native_cache_rate"] = round(100 * hits / total, 2)
+        elif not counts:
+            rate = re.search(r"^Cache hit rate:\s*(\d+(?:\.\d+)?)%", detail, re.MULTILINE)
+            if rate and float(rate[1]) <= 100:
+                metrics["native_cache_rate"] = float(rate[1])
     for name, hits, total, count in re.findall(
         r"^Bench (spec|cache) tokens: (\d+)/(\d+) requests=(\d+)$", output_str, re.MULTILINE
     ):

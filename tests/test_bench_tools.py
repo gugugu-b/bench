@@ -88,6 +88,8 @@ class BenchToolsTest(unittest.TestCase):
         self.assertNotIn("--percentile-metrics", command)
         self.assertNotIn("--tokenize-prompt", command)
         self.assertNotIn("--flush-cache", command)
+        self.assertIn("--cache-report", command)
+        self.assertNotIn("--gsp-ordered", command)
         self.assertEqual(command, self.build("sglang", "random-ids"))
 
     def test_sglang_gsp_maps_prefix_and_request_counts(self):

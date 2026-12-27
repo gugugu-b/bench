@@ -14,6 +14,8 @@ from .benchmark import meet_requirements, run_benchmark_with_retry_and_metrics
 from .config import (
     BENCH_METADATA_HEADERS,
     POINT_METRICS_HEADERS,
+    PrefixCount,
+    resolve_num_prefixes,
     STOP_ON_BREACH,
     TTFT_LABEL,
     TPOT_LABEL,
@@ -52,7 +54,7 @@ class SweepResult:
     dataset: str
     num_prompts_ratio: float
     pc_ratio: float
-    num_prefixes: int
+    num_prefixes: PrefixCount
     ttft_max: float
     tpot_max: float
     points: List[PointResult] = field(default_factory=list)
@@ -73,10 +75,12 @@ class SweepResult:
 
 
 def point_metrics_row(dataset: str, input_len: int, output_len: int, point: PointResult,
-                      pc_ratio: float, num_prefixes: int) -> list:
+                      pc_ratio: float, num_prefixes: PrefixCount) -> list:
     """单个并发点的 point_metrics 表行(含两个单并发归一化吞吐列)。"""
     m = point.metrics
     ds_pc, ds_np = dataset_prefix_fields(dataset, pc_ratio, num_prefixes)
+    if ds_np != "":
+        ds_np = resolve_num_prefixes(ds_np, point.concurrency)
     return [
         dataset, input_len, output_len, point.concurrency, ds_pc, ds_np,
         m['mean_ttft'], m['mean_tpot'],
@@ -99,7 +103,7 @@ def run_concurrency_sweep(input_len: int, output_len: int, concurrency_list: Lis
                           vllm_bench_result_file_name: str,
                           sweep_results_file_name: str,
                           point_metrics_file_name: str,
-                          pc_ratio: float, num_prefixes: int,
+                          pc_ratio: float, num_prefixes: PrefixCount,
                           warmup_rounds: int = 1) -> SweepResult:
     """按给定并发列表逐点测试,返回 SweepResult。
 

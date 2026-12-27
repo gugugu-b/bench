@@ -39,6 +39,7 @@ from .bench_tools import (
     build_bench_command,
     can_fallback_vllm_cli,
     resolve_bench_runtime,
+    rejects_cache_report,
     rejects_gsp_tokenize_prompt,
     summarize_cli_error,
     to_vllm_direct_command,
@@ -193,7 +194,7 @@ def save_perf_log_entry(input_len: int, output_len: int, concurrency: int, num_p
 
 
 def _build_bench_cmd(input_len: int, output_len: int, concurrency: int,
-                     dataset: str, num_prompts: int, pc_ratio: float, num_prefixes: int):
+                     dataset: str, num_prompts: int, pc_ratio: float, num_prefixes: config.PrefixCount):
     """通过工具适配层生成命令。"""
     return build_bench_command(
         get_bench_runtime(), input_len, output_len, concurrency,
@@ -231,6 +232,12 @@ def _run_bench_command_with_fallback(cmd):
                 "为保证输入 token 长度准确，本次未自动切换为文本模式。"
             )
             raise
+        if runtime.tool == "sglang" and "--cache-report" in cmd and rejects_cache_report(e):
+            runtime.cache_report_supported = False
+            logging.warning("当前 SGLang 客户端不支持 --cache-report，本轮及后续测试改用请求计数或 /metrics")
+            fallback_cmd = cmd.copy()
+            fallback_cmd.remove("--cache-report")
+            return _run_subprocess(fallback_cmd), fallback_cmd
         if not can_fallback_vllm_cli(runtime, cmd, e):
             raise
         reason = summarize_cli_error(e)
@@ -330,7 +337,15 @@ def _formal_test_with_scrape(cmd, input_len, output_len, concurrency, num_prompt
         cache_rate, spec_rate = compute_metrics_rates(
             before, after, spec_snapshots,
         )
-        metrics['prefix_cache_hit_rate'] = metrics.get('request_cache_rate', cache_rate)
+        if runtime.tool == "sglang" and "native_cache_rate" in metrics:
+            cache_rate = metrics["native_cache_rate"]
+            metrics["cache_rate_source"] = "cache_report"
+        elif "request_cache_rate" in metrics:
+            cache_rate = metrics["request_cache_rate"]
+            metrics["cache_rate_source"] = "request_tokens"
+        else:
+            metrics["cache_rate_source"] = "metrics" if cache_rate != "" else ""
+        metrics["prefix_cache_hit_rate"] = cache_rate
         server_engine = runtime.server_engine or _detect_backend(after) or _detect_backend(before)
         bench_rate, source = select_spec_accept_rate(
             metrics, runtime.tool, server_engine, runtime.server_info,
@@ -374,7 +389,7 @@ def run_benchmark_with_metrics(input_len: int, output_len: int, concurrency: int
                                ttft_max: float, tpot_max: float,
                                vllm_bench_result_file_name: str, sweep_results_file_name: str,
                                dataset: str, num_prompts_ratio: float,
-                               pc_ratio: float, num_prefixes: int,
+                               pc_ratio: float, num_prefixes: config.PrefixCount,
                                warmup_rounds: int = 1) -> Tuple[float, float, dict]:
     """运行 benchmark,提取指标。ENABLE_DOUBLE_RUN 时先用相同命令预热 warmup_rounds 轮,再正式测试。"""
     global _bench_err_num
@@ -432,7 +447,7 @@ def run_benchmark_with_retry_and_metrics(input_len: int, output_len: int, concur
                                          ttft_max: float, tpot_max: float,
                                          vllm_bench_result_file_name: str, sweep_results_file_name: str,
                                          dataset: str, num_prompts_ratio: float,
-                                         pc_ratio: float, num_prefixes: int,
+                                         pc_ratio: float, num_prefixes: config.PrefixCount,
                                          warmup_rounds: int = 1,
                                          retries: int = MAX_RETRIES) -> Tuple[float, float, dict]:
     """运行测试,失败则重试,成功即返回。"""

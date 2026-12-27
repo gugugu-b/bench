@@ -23,6 +23,7 @@ class BenchRuntime:
     selection: str = "manual"
     server_info: dict = field(default_factory=dict)
     vllm_launcher: str = "cli"
+    cache_report_supported: bool = True
 
 
 VLLM_BENCH_CLI_PREFIX = ("vllm", "bench", "serve")
@@ -98,6 +99,14 @@ def _error_output_text(error: Exception) -> str:
     if isinstance(output, bytes):
         output = output.decode("utf-8", errors="replace")
     return _ANSI_ESCAPE_RE.sub("", str(output))
+
+
+def rejects_cache_report(error: Exception) -> bool:
+    """仅在命令行解析器明确拒绝 --cache-report 时允许移除该选项。"""
+    return bool(re.search(
+        r"(?:unrecognized arguments?|unknown (?:argument|option)|no such option)"
+        r":?\s+--cache-report(?:\s|$)", _error_output_text(error), re.IGNORECASE,
+    ))
 
 
 def rejects_gsp_tokenize_prompt(cmd: list, error: Exception) -> bool:
@@ -259,7 +268,7 @@ def resolve_bench_runtime() -> BenchRuntime:
 
 def build_bench_command(runtime: BenchRuntime, input_len: int, output_len: int,
                         concurrency: int, dataset: str, num_prompts: int,
-                        pc_ratio: float, num_prefixes: int) -> list:
+                        pc_ratio: float, num_prefixes: config.PrefixCount) -> list:
     """生成命令;SGLang 内置预热关闭,由项目统一执行外部预热轮。"""
     tool = _tool_name(runtime.tool)
     selected_dataset = actual_dataset(dataset, tool)
@@ -267,8 +276,7 @@ def build_bench_command(runtime: BenchRuntime, input_len: int, output_len: int,
     if prefix_dataset:
         if not math.isfinite(pc_ratio) or not 0 <= pc_ratio <= 1:
             raise ValueError(f"pc_ratio 必须在 [0, 1] 内: {pc_ratio}")
-        if num_prefixes <= 0:
-            raise ValueError(f"num_prefixes 必须大于 0: {num_prefixes}")
+        num_prefixes = config.resolve_num_prefixes(num_prefixes, concurrency)
         # 原生 GSP 直接拼接 token IDs，其余模式保留原有分段取整规则。
         prefix_len = math.ceil(input_len * pc_ratio)
         tokenize_gsp = tool == "sglang" and config.SGLANG_BACKEND == "sglang"
@@ -321,6 +329,9 @@ def build_bench_command(runtime: BenchRuntime, input_len: int, output_len: int,
         "--output-file", os.devnull,
         "--dataset-name", selected_dataset,
     ]
+    if (config.SGLANG_CACHE_REPORT and runtime.cache_report_supported
+            and config.SGLANG_BACKEND in ("sglang", "sglang-native", "sglang-oai", "sglang-oai-chat")):
+        command.append("--cache-report")
     algorithm = _spec_server_config(runtime.server_info).get("speculative_algorithm")
     report = config.SGLANG_REQUEST_REPORT
     if config.SGLANG_BACKEND in ("sglang", "sglang-native") and (
@@ -338,6 +349,8 @@ def build_bench_command(runtime: BenchRuntime, input_len: int, output_len: int,
                 f"generated-shared-prefix 请求数 {num_prompts} 必须能被前缀组数 "
                 f"num_prefixes={num_prefixes} 整除"
             )
+        if config.SGLANG_GSP_ORDERED:
+            command.append("--gsp-ordered")
         if tokenize_gsp:
             command.append("--tokenize-prompt")
         command += [

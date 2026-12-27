@@ -4,7 +4,7 @@
 > 在 TTFT / TPOT 阈值内找出**最大达标并发**。
 
 [![Python](https://img.shields.io/badge/Python-3.9%2B-blue)](https://www.python.org/)
-[![Version](https://img.shields.io/badge/Version-v1.5.0-blue)](CHANGELOG.md#v150---2026-12-27)
+[![Version](https://img.shields.io/badge/Version-v1.5.1-blue)](CHANGELOG.md#v151---2026-12-27)
 [![Status](https://img.shields.io/badge/Status-Active-success)](CHANGELOG.md)
 
 ---
@@ -92,9 +92,12 @@ SGLang 使用显式 `--random-range-ratio 1` / `--gsp-range-ratio 1` 固定采�
 使用 `SGLANG_BACKEND = "sglang"` 时，GSP 自动添加 `--tokenize-prompt`，直接向
 `/generate` 发送 token IDs。请使用支持 GSP 该选项的 SGLang 版本（已验证 0.5.23）。
 如果客户端不识别该参数或旧版 GSP 通过断言拒绝该参数，脚本会打印中文警告并保留原始错误，不自动切换为文本模式。
-共享前缀组数沿用 `num_prefixes`（默认 `1`），前缀长度为 `ceil(input_len × pc_ratio)`，
+共享前缀组数沿用 `num_prefixes`（默认 `"concurrency"`，每个并发点按当前并发数分组），前缀长度为 `ceil(input_len × pc_ratio)`，
 后缀长度为 `input_len − 前缀长度`。例如输入 1024、共享比例 90% 时，前缀 922、后缀 102。
 其他后端和 vLLM 仍分别向上取整。输出长度沿用 `output_len`。
+默认加入 `--gsp-ordered`，按组排列请求。并发 8 时，默认生成 8 组，每组 2 条，共 16 条。
+该参数只控制数据集排列，不指定服务端 DP。预热与正式轮使用相同命令，可能复用完整请求。
+动态组数的目录后缀为 `_npconcurrency`，逐点 CSV 记录实际组数，汇总表记录最优并发对应的组数。
 GSP 的每组请求数为 `num_prompts / num_prefixes`；无法整除时明确报配置错误。
 SGLang 内部预热固定为 `--warmup-requests 0`，预热统一由本工具的 `WARMUP_ROUNDS`
 控制，默认不清空服务端缓存。
@@ -103,7 +106,12 @@ SGLang 内部预热固定为 `--warmup-requests 0`，预热统一由本工具的
 
 ## 配置
 
-所有配置集中在 `bench_core/config.py`，环境相关配置（被测服务信息、perf_log 输出）统一放在文件顶部「环境配置」分节，切换环境只需改顶部一处：
+所有配置集中在 `bench_core/config.py`。切换环境时，先核对文件顶部的模型与服务地址、日志路径和压测客户端。
+
+当前 `IO` 只运行共享前缀数据集，直连 `127.0.0.1:30000`。9 档输入长度分别测试 50% 和 95% 共享前缀，共 96 个正式测试点。
+如需同时测试随机数据集，将用例的 `datasets` 改为 `["random", "prefix_repetition"]`。
+以并发 8 为例，随机数据集每轮发送 24 个请求，共享前缀数据集每个比例每轮发送 16 个请求。
+共享比例描述请求的构造方式。实际命中率还受缓存页大小、DP 分流和预热数据复用影响。
 
 | 配置项                                                  | 含义                                                                                                                                                                        | 默认值                                    |
 | ------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------- |
@@ -114,16 +122,18 @@ SGLang 内部预热固定为 `--warmup-requests 0`，预热统一由本工具的
 | `BACKEND` / `SGLANG_BACKEND` | 分别传给 vLLM / SGLang bench 的请求协议参数 | `"vllm"` / `"sglang"` |
 | `VLLM_BENCH_MODE` / `VLLM_PYTHON` | vLLM bench 启动方式（`auto` 优先 CLI、导入失败自动回退直调 / `cli` / `direct`）与直调回退使用的 Python | `"auto"` / `sys.executable` |
 | `SGLANG_PYTHON` / `SGLANG_BENCH_MODULE` | SGLang bench 使用的 Python 与模块入口 | `sys.executable` / `"sglang.bench_serving"` |
+| `SGLANG_CACHE_REPORT` | 请求 SGLang 原生缓存报告。客户端明确拒绝参数时告警并移除该选项重试 | `True` |
+| `SGLANG_GSP_ORDERED` | 前缀数据集保留生成顺序 | `True` |
 | `SGLANG_REQUEST_REPORT` | 原生 /generate 请求级统计。识别到 DSPARK、EAGLE、NEXTN 或 MTP 时自动开启，True 强制开启，False 关闭 | `"auto"` |
 | `SGLANG_SPECULATIVE_NUM_DRAFT_TOKENS` / `SGLANG_SPECULATIVE_NUM_STEPS` | `Accept length:` 换算的手工兜底参数；优先使用服务端 `/server_info` 中的投机参数 | `None` / `None` |
-| `NUM_PROMPTS_RATIO`                                   | 全局「请求数 : 并发数」比例                                                                                                                                                 | `2`                                     |
+| `NUM_PROMPTS_RATIO` / `PREFIX_REPETITION_NUM_PROMPTS_RATIO` | 随机数据集 / 共享前缀数据集的默认请求数与并发数之比 | `3` / `2` |
 | `STOP_ON_BREACH`                                      | 某点未达标时是否提前结束本组合剩余并发点                                                                                                                                    | `False`                                 |
 | `DEFAULT_TTFT_MAX` / `DEFAULT_TPOT_MAX`             | 全局阈值默认值 (ms)                                                                                                                                                         | `3000` / `100`                        |
 | `TTFT_LABEL` / `TPOT_LABEL`                         | 判定用指标，可选 Mean / Median / P99                                                                                                                                        | `Mean`                                  |
 | `HOST` / `PORT` / `SERVED_MODEL_NAME` / `MODEL` | 被测推理服务信息 | 见文件 |
 | `TEMPERATURE`                                         | bench serve 采样温度（random / prefix_repetition 两种模式共用）                                                                                                             | `0`                                     |
 | `PERCENTILE_METRICS`                                  | vLLM bench `--percentile-metrics` 值，含 `e2el` 才会输出端到端时延统计；SGLang 从自身结果中的 E2E Latency 读取 | `ttft,tpot,itl,e2el` |
-| `PREFIX_REPETITION_PC_RATIO` 等                       | 前缀重复数据集全局默认参数（前缀占比 / 前缀数），可在`IO` 用例里用 `pc_ratio` / `num_prefixes` 按用例覆盖                                                             | `[0.5, 0.95]` / `1`                           |
+| `PREFIX_REPETITION_PC_RATIO` 等                       | 前缀重复数据集全局默认参数（前缀占比 / 前缀数），可在`IO` 用例里用 `pc_ratio` / `num_prefixes` 按用例覆盖                                                             | `[0.5, 0.95]` / `"concurrency"`                           |
 | `ENABLE_DOUBLE_RUN`                                   | 是否开启预热：正式测试前先用相同命令预热若干轮                                                                                                                              | `True`                                  |
 | `WARMUP_ROUNDS` | 预热轮数（`ENABLE_DOUBLE_RUN=True` 时生效）；int 为所有数据集统一轮数，dict 按数据集指定（如 `{"random": 1, "prefix_repetition": 4}`）；用例级 `warmup_rounds` 可覆盖 | `{"random": 1, "prefix_repetition": 1}` |
 | `ENABLE_METRICS_SCRAPE` 等 | 是否从被测服务 `/metrics`（Prometheus）抓取指标，计算 prefix cache 命中率与投机采样接受率；`METRICS_SCRAPE_PATH` / `METRICS_SCRAPE_TIMEOUT` 控制路径与超时，`SPEC_RATE_SAMPLE_INTERVAL` 控制 SGLang 接受率测试中采样间隔（短窗口 Gauge，须稳态期间多次采样取平均）。**服务端要求**：vLLM 默认与 API 同端口暴露（需 `--enable-prefix-caching` 才有 cache 数据）；SGLang 需启动时加 `--enable-metrics` | `True` / `/metrics` / `5` / `5` |
@@ -137,10 +147,10 @@ SGLang 内部预热固定为 `--warmup-requests 0`，预热统一由本工具的
 | ------------------------------ | ---- | ------------------------------------------------------------------------------------------------------------------------------------ |
 | `input_len` / `output_len` | 是   | 输入 / 输出 token 长度                                                                                                               |
 | `concurrency`                | 是   | 该组合要跑的并发点列表（写单个 int 等价于`[int]`）                                                                                 |
-| `num_prompts_ratio`          | 否   | 「请求数 : 并发数」比例，缺省用全局`NUM_PROMPTS_RATIO`                                                                             |
+| `num_prompts_ratio`          | 否   | 「请求数 : 并发数」比例，默认随机数据集为 3 倍，共享前缀数据集为 2 倍                                                                             |
 | `ttft_max` / `tpot_max`    | 否   | 该用例的阈值 (ms)，缺省用全局默认值                                                                                                  |
 | `pc_ratio`                   | 否   | 共享前缀场景下 prefix 在输入长度中的占比，缺省用全局 `PREFIX_REPETITION_PC_RATIO`；可填单值 `0.9` 或列表 `[0.5, 0.95]`。每个比例单独测试并保存结果，随机数据集只跑一次 |
-| `num_prefixes`               | 否   | 共享前缀场景的前缀数（SGLang 为组数），缺省用全局 `PREFIX_REPETITION_NUM_PREFIXES`，默认 `1` |
+| `num_prefixes`               | 否   | 共享前缀场景的前缀数（SGLang 为组数），可选固定正整数或 `"concurrency"`，缺省用全局 `PREFIX_REPETITION_NUM_PREFIXES` |
 | `datasets`                   | 否   | 该用例要跑的数据集列表，缺省用全局`DATASET_MODES`；只需对比前缀占比等单数据集场景可避免重复跑 random                               |
 | `warmup_rounds`              | 否   | 预热轮数：int（该用例统一）或`{dataset: 轮数}`（按数据集），缺省用全局 `WARMUP_ROUNDS`；填 0 表示该场景不预热                    |
 
@@ -208,7 +218,8 @@ bench/
   对 EAGLE / steps=3 / topk=1 / draft tokens=4，`Accept length: 2.74` 对应约 `58%`。
   该换算保留日志原本的统计范围；部分版本的接受长度是服务端累计值，不保证只属于当前并发点。
   参数或日志无可用值时使用下述 `/metrics` 口径，两者都不可用则留空；
-- `prefix_cache_hit_rate`（prefix cache 命中率，百分数）：优先使用上述原生终帧的
+- `prefix_cache_hit_rate`（prefix cache 命中率，百分数）：SGLang 优先使用 `--cache-report` 的
+  `Total cached tokens / Total prompt tokens × 100`，保留两位小数。原生报告缺失时回退到请求终帧的
   `100 × Σcached_tokens / Σprompt_tokens`，不可用时取被测服务 `/metrics`
   正式测试前后快照，按指标前缀自动识别 vLLM / SGLang 后端：
   - vLLM：`prefix_cache_hit_rate` = Δhits ÷ Δqueries × 100
@@ -284,6 +295,9 @@ bench/
 python3 -B -m unittest discover -s tests -v
 ```
 
+v1.5.1（2026-12-27）通过 77 项离线测试，并校验默认 96 个正式测试点的命令参数。
+验证覆盖动态分组、预热和正式轮命令、原生缓存报告优先级、旧客户端回退及 CSV 导出。
+
 v1.4.1（2026-11-26）验证结果：
 
 - **63 项离线测试通过**（在 v1.4.0 的 52 项基础上新增 11 项），覆盖 `VLLM_BENCH_MODE`
@@ -304,4 +318,4 @@ v1.4.0（2026-11-01）发布验证结果：
 
 ## 版本历史
 
-见 [CHANGELOG.md](CHANGELOG.md)。当前版本 **v1.5.0**，版本日期 **2026-12-27**。
+见 [CHANGELOG.md](CHANGELOG.md)。当前版本 **v1.5.1**，版本日期 **2026-12-27**。

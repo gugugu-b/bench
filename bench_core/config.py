@@ -3,8 +3,9 @@
 import math
 import sys
 from datetime import datetime
+from typing import Union
 
-VERSION = "v1.5.0"
+VERSION = "v1.5.1"
 
 # ============================================================
 # 1. 模型与被测服务
@@ -45,8 +46,11 @@ PERCENTILE_METRICS = "ttft,tpot,itl,e2el"
 # ============================================================
 DATASET_MODES = ["random", "prefix_repetition"]  # IO 中的 datasets 优先
 PREFIX_REPETITION_PC_RATIO = [0.5, 0.95]         # 每个共享前缀比例单独测试
-PREFIX_REPETITION_NUM_PREFIXES = 1               # 共享前缀组数
-NUM_PROMPTS_RATIO = 2       # 默认请求数为并发数的倍数，当前 IO 逐项指定为 3
+PREFIX_REPETITION_NUM_PREFIXES = "concurrency"  # 跟随并发，也可填固定正整数
+NUM_PROMPTS_RATIO = 3       # random / random-ids 默认请求数为并发数的 3 倍
+PREFIX_REPETITION_NUM_PROMPTS_RATIO = 2  # 共享前缀组数等于并发时，每组 2 个请求
+SGLANG_GSP_ORDERED = True   # 保持同组请求相邻，关闭随机打乱
+SGLANG_CACHE_REPORT = True  # 优先使用 SGLang 原生缓存报告
 TEMPERATURE = 0
 IGNORE_EOS = "--ignore-eos"
 
@@ -70,7 +74,6 @@ IO = [
         "input_len": 1024,
         "output_len": 1024,
         "concurrency": [1, 4, 8, 16, 32, 64],
-        "num_prompts_ratio": 3,
         "ttft_max": 3000,
         "tpot_max": 100,
         "datasets": ["prefix_repetition"],
@@ -79,7 +82,6 @@ IO = [
         "input_len": 2048,
         "output_len": 1024,
         "concurrency": [1, 4, 8, 16, 32, 64],
-        "num_prompts_ratio": 3,
         "ttft_max": 3000,
         "tpot_max": 100,
         "datasets": ["prefix_repetition"],
@@ -88,7 +90,6 @@ IO = [
         "input_len": 4096,
         "output_len": 1024,
         "concurrency": [1, 4, 8, 16, 32, 64],
-        "num_prompts_ratio": 3,
         "ttft_max": 3000,
         "tpot_max": 100,
         "datasets": ["prefix_repetition"],
@@ -97,7 +98,6 @@ IO = [
         "input_len": 8192,
         "output_len": 1024,
         "concurrency": [1, 4, 8, 16, 32, 64],
-        "num_prompts_ratio": 3,
         "ttft_max": 3000,
         "tpot_max": 100,
         "datasets": ["prefix_repetition"],
@@ -106,7 +106,6 @@ IO = [
         "input_len": 16384,
         "output_len": 1024,
         "concurrency": [1, 4, 8, 16, 32, 64],
-        "num_prompts_ratio": 3,
         "ttft_max": 3000,
         "tpot_max": 100,
         "datasets": ["prefix_repetition"],
@@ -115,7 +114,6 @@ IO = [
         "input_len": 32768,
         "output_len": 1024,
         "concurrency": [1, 4, 8, 16, 32, 64],
-        "num_prompts_ratio": 3,
         "ttft_max": 3000,
         "tpot_max": 100,
         "datasets": ["prefix_repetition"],
@@ -124,7 +122,6 @@ IO = [
         "input_len": 65536,
         "output_len": 1024,
         "concurrency": [1, 4, 8, 16, 32],
-        "num_prompts_ratio": 3,
         "ttft_max": 3000,
         "tpot_max": 100,
         "datasets": ["prefix_repetition"],
@@ -133,7 +130,6 @@ IO = [
         "input_len": 131072,
         "output_len": 1024,
         "concurrency": [1, 4, 8, 16],
-        "num_prompts_ratio": 3,
         "ttft_max": 3000,
         "tpot_max": 100,
         "datasets": ["prefix_repetition"],
@@ -142,7 +138,6 @@ IO = [
         "input_len": 262144,
         "output_len": 1024,
         "concurrency": [1, 4, 8],
-        "num_prompts_ratio": 3,
         "ttft_max": 3000,
         "tpot_max": 100,
         "datasets": ["prefix_repetition"],
@@ -185,6 +180,21 @@ SCRIPT_START_TIME = _SCRIPT_STARTED_AT.strftime("%H%M%S")
 SCRIPT_START_DATE = _SCRIPT_STARTED_AT.strftime("%Y%m%d")
 SCRIPT_START_STAMP = _SCRIPT_STARTED_AT.strftime("%Y%m%d_%H%M%S_%f")
 
+
+PrefixCount = Union[int, str]
+
+
+def resolve_num_prefixes(value: PrefixCount, concurrency: int) -> int:
+    """把共享前缀组数配置转换为当前并发点的实际组数。"""
+    if value == "concurrency":
+        value = concurrency
+    if isinstance(value, str) and value.strip().isdecimal():
+        value = int(value)
+    if type(value) is not int or value <= 0:
+        raise ValueError(f'num_prefixes 必须为正整数或 "concurrency"，收到 {value!r}')
+    return value
+
+
 def expand_cases(cases):
     """按配置顺序展开共享前缀比例，非前缀数据集每条用例只跑一次。"""
     for case in cases:
@@ -203,6 +213,9 @@ def expand_cases(cases):
 
 def resolve_case(case: dict) -> dict:
     """把用户写的用例字典补全成完整配置(缺字段用全局默认值)。"""
+    datasets = list(case.get("datasets") or DATASET_MODES)
+    default_ratio = (PREFIX_REPETITION_NUM_PROMPTS_RATIO
+                     if all(is_prefix_dataset(ds) for ds in datasets) else NUM_PROMPTS_RATIO)
     conc = case.get("concurrency") or []
     if isinstance(conc, int):
         conc = [conc]
@@ -210,12 +223,12 @@ def resolve_case(case: dict) -> dict:
         "input_len": int(case["input_len"]),
         "output_len": int(case["output_len"]),
         "concurrency": [int(c) for c in conc],
-        "num_prompts_ratio": float(case.get("num_prompts_ratio") or NUM_PROMPTS_RATIO),
+        "num_prompts_ratio": float(case.get("num_prompts_ratio") or default_ratio),
         "ttft_max": float(case.get("ttft_max", DEFAULT_TTFT_MAX)),
         "tpot_max": float(case.get("tpot_max", DEFAULT_TPOT_MAX)),
         "pc_ratio": case.get("pc_ratio", PREFIX_REPETITION_PC_RATIO),
-        "num_prefixes": int(case.get("num_prefixes", PREFIX_REPETITION_NUM_PREFIXES)),
-        "datasets": list(case.get("datasets") or DATASET_MODES),
+        "num_prefixes": case.get("num_prefixes", PREFIX_REPETITION_NUM_PREFIXES),
+        "datasets": datasets,
         "warmup_rounds": case.get("warmup_rounds"),
     }
 
@@ -226,7 +239,7 @@ def compute_num_prompts(concurrency: int, ratio: float) -> int:
     return max(concurrency, n) if ratio >= 1 else max(1, n)
 
 
-def prefix_context_tag(dataset: str, pc_ratio: float, num_prefixes: int) -> str:
+def prefix_context_tag(dataset: str, pc_ratio: float, num_prefixes: PrefixCount) -> str:
     """prefix_repetition 数据集的上下文目录后缀。
 
     输入输出相同但前缀参数不同的用例,靠该后缀区分 context 目录与汇总表行;
@@ -237,7 +250,7 @@ def prefix_context_tag(dataset: str, pc_ratio: float, num_prefixes: int) -> str:
     return f"_pc{pc_ratio:g}_np{num_prefixes}"
 
 
-def dataset_prefix_fields(dataset: str, pc_ratio: float, num_prefixes: int):
+def dataset_prefix_fields(dataset: str, pc_ratio: float, num_prefixes: PrefixCount):
     """前缀参数在 CSV 标识列中的取值。
 
     仅 prefix_repetition 数据集有意义,返回原值;random 等其他数据集返回空串,

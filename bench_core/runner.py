@@ -20,6 +20,7 @@ from .config import (
     compute_num_prompts,
     dataset_prefix_fields,
     expand_cases,
+    resolve_num_prefixes,
     resolve_warmup_rounds,
 )
 from .csv_io import get_base_filename
@@ -213,6 +214,8 @@ def run_test_cases():
                 best_c, best_np = 0, 0
                 ttft, tpot, metrics = float('inf'), float('inf'), {}
 
+            if ds_np == "concurrency":
+                ds_np = resolve_num_prefixes(ds_np, best_c) if best else ""
             summary_results.append({
                 "dataset": dataset,
                 "input_len": input_len,

@@ -80,6 +80,51 @@ class BenchmarkIntegrationTests(unittest.TestCase):
                 'result.csv', 'sweep.csv', 3000, 100, '',
             )
 
+    def test_ordered_groups_follow_concurrency_in_warmup_and_exports(self):
+        case = dict(input_len=2048, output_len=1024, concurrency=[1, 8],
+                    datasets=["prefix_repetition"], pc_ratio=0.5)
+        runtime = BenchRuntime("sglang", "sglang")
+        with patch.object(runner, "IO", [case]), \
+             patch.object(benchmark, "resolve_bench_runtime", return_value=runtime), \
+             patch.object(benchmark, "_scrape_metrics_snapshot", return_value=None), \
+             patch.object(benchmark, "_run_subprocess", side_effect=bench_output) as run:
+            runner.run_test_cases()
+        self.assertEqual(run.call_count, 4)
+        for call, n in zip(run.call_args_list, (1, 1, 8, 8)):
+            cmd = call.args[0]
+            for flag in ("--cache-report", "--gsp-ordered", "--tokenize-prompt"):
+                self.assertIn(flag, cmd)
+            for flag, expected in (("--gsp-num-groups", n), ("--gsp-prompts-per-group", 2),
+                                   ("--max-concurrency", n), ("--num-prompts", 2*n)):
+                self.assertEqual(cmd[cmd.index(flag)+1], str(expected))
+        for pattern in ("point_metrics-*.csv", "import_all_perf.csv", "summary_*.csv", "best_metrics_*.csv"):
+            rows = self.read_csv(next(self.root.rglob(pattern)))
+            self.assertEqual([r["num_prefixes"] for r in rows], ["1", "8"] if len(rows)==2 else ["8"])
+
+    def test_native_cache_report_precedes_request_counts(self):
+        cmd = ["--num-prompts", "12", "--max-concurrency", "4"]
+        for hits, expected in [(6400, 52.08), (0, 0.0)]:
+            log = bench_output(cmd) + f"""----------------Cache Hit Details-----------------
+Total prompt tokens:                     12288
+Total cached tokens:                     {hits}
+Cache hit rate:                          {expected:.1f}%
+Bench cache tokens: 3072/12288 requests=12
+"""
+            _, _, m = self.formal(BenchRuntime("sglang", "sglang"), log)
+            self.assertEqual(m["prefix_cache_hit_rate"], expected)
+            self.assertEqual(m["cache_rate_source"], "cache_report")
+
+    def test_unsupported_cache_report_falls_back_once(self):
+        runtime = benchmark.initialize_bench_runtime(BenchRuntime("sglang", "sglang"))
+        args = (runtime, 1024, 128, 4, "prefix_repetition", 8, 0.5, "concurrency")
+        cmd = build_bench_command(*args)
+        error = subprocess.CalledProcessError(2, cmd, output="error: unrecognized arguments: --cache-report")
+        with patch.object(benchmark, "_run_subprocess", side_effect=[error, "ok"]), self.assertLogs(level="WARNING"):
+            output, actual = benchmark._run_bench_command_with_fallback(cmd)
+        self.assertEqual(output, "ok")
+        self.assertEqual(actual, [arg for arg in cmd if arg != "--cache-report"])
+        self.assertEqual(build_bench_command(*args), actual)
+
     def test_mtp_auto_detects_nested_server_args_and_collects_tokens(self):
         for algorithm in ("EAGLE", "NEXTN", "MTP"):
             args = {"speculative_algorithm": algorithm, "speculative_num_draft_tokens": 6,
@@ -138,7 +183,7 @@ class BenchmarkIntegrationTests(unittest.TestCase):
 
     def test_pc_ratio_list_separates_results_without_repeating_random(self):
         case = dict(input_len=1024, output_len=1024, concurrency=[1], warmup_rounds=0,
-                    datasets=["random", "prefix_repetition"], pc_ratio=[0.5, 0.9, 0.5])
+                    datasets=["random", "prefix_repetition"], num_prefixes=1, pc_ratio=[0.5, 0.9, 0.5])
         with patch.object(runner, "IO", [case]), \
              patch.object(benchmark, "resolve_bench_runtime", return_value=BenchRuntime("sglang", "sglang")), \
              patch.object(benchmark, "_scrape_metrics_snapshot", return_value=None), \
@@ -149,6 +194,15 @@ class BenchmarkIntegrationTests(unittest.TestCase):
         self.assertEqual([row["pc_ratio"] for row in rows], ["", "0.5", "0.9"])
         for ratio in ("0.5", "0.9"):
             self.assertTrue(list(self.root.rglob(f"context_1024x1024_pc{ratio}_np1")))
+
+    def test_dataset_prompt_ratios_and_case_override(self):
+        for datasets in (["random", "prefix_repetition"], ["random-ids", "generated-shared-prefix"]):
+            case = dict(input_len=1024, output_len=1024, concurrency=[8], datasets=datasets, pc_ratio=0.5)
+            for override, expected in ((None, [24, 16]), (4, [32, 32])):
+                case["num_prompts_ratio"] = override
+                counts = [config.compute_num_prompts(8, c["num_prompts_ratio"])
+                          for c in config.expand_cases([case])]
+                self.assertEqual(counts, expected)
 
     def test_default_prefix_ratios_and_scalar_override(self):
         case = dict(input_len=2048, output_len=1024, concurrency=[8], datasets=["prefix_repetition"])
