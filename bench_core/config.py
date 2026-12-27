@@ -13,7 +13,8 @@ VERSION = "v1.5.2"
 SERVED_MODEL_NAME = "DeepSeek-V4.1-Flash-1214-Channel-INT4-w4a8"  # /v1/models 返回的模型名
 MODEL = f"/data3/model/{SERVED_MODEL_NAME}"  # 压测客户端可访问的模型和分词器路径
 HOST = "127.0.0.1"
-PORT = "30000"  # 直连 SGLang 原生服务
+PORT = "30000"  # 原生服务端口，服务识别、清缓存和 /metrics 始终使用此端口
+SGLANG_ROUTER_PORT = None  # 同机 Router 可设为 "30001"，仅转发 SGLang bench 请求
 
 # ============================================================
 # 2. 压测日志与结果位置（相对运行目录）
@@ -57,7 +58,11 @@ IGNORE_EOS = "--ignore-eos"
 # 仅限独占压测。客户端与服务端均为 SGLang 时，每个测试点首轮预热前清一次服务端 KV。
 SGLANG_FLUSH_CACHE_BEFORE_CASE = True
 SGLANG_FLUSH_CACHE_TIMEOUT = 60  # 服务端等待空闲的最长秒数
-ENABLE_DOUBLE_RUN = True    # 正式测试前使用相同命令预热
+ENABLE_DOUBLE_RUN = True
+# SGLang 原生 GSP 两轮使用相同种子和公共前缀。预热长度为上限，设为 None 沿用正式长度。
+SGLANG_GSP_SEED = 42
+SGLANG_GSP_WARMUP_QUESTION_LEN = 1
+SGLANG_GSP_WARMUP_OUTPUT_LEN = 16
 WARMUP_ROUNDS = {"random": 1, "prefix_repetition": 1}  # 也可统一设为整数，0 表示不预热
 
 # ============================================================

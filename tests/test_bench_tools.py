@@ -118,6 +118,41 @@ class BenchToolsTest(unittest.TestCase):
                 self.assertNotIn("--tokenize-prompt", command)
                 self.assertEqual(self.value(command, "--gsp-question-len"), "922")
 
+    def test_short_warmup_limits_and_disable(self):
+        args = (BenchRuntime("sglang"), 1024, 1024, 8, "prefix_repetition", 24, 0.5, "concurrency")
+        cmd = build_bench_command(*args, is_warmup=True)
+        self.assertEqual(self.value(cmd, "--gsp-system-prompt-len"), "512")
+        self.assertEqual(self.value(cmd, "--gsp-question-len"), "1")
+        self.assertEqual(self.value(cmd, "--gsp-output-len"), "16")
+        for q, out in ((None, None), (2048, 2048)):
+            with patch.multiple(config, SGLANG_GSP_WARMUP_QUESTION_LEN=q, SGLANG_GSP_WARMUP_OUTPUT_LEN=out):
+                self.assertEqual(build_bench_command(*args, is_warmup=True), build_bench_command(*args))
+        with patch.object(config, "SGLANG_GSP_WARMUP_QUESTION_LEN", 0):
+            with self.assertRaisesRegex(ValueError, "WARMUP_QUESTION_LEN"):
+                build_bench_command(*args, is_warmup=True)
+
+    def test_short_warmup_only_applies_to_native_gsp(self):
+        for tool, dataset, backend in (("sglang", "random", "sglang"),
+                                       ("sglang", "prefix_repetition", "sglang-oai"),
+                                       ("vllm", "prefix_repetition", "sglang")):
+            args = (BenchRuntime(tool), 1024, 1024, 8, dataset, 24, 0.5, "concurrency")
+            with patch.object(config, "SGLANG_BACKEND", backend):
+                self.assertEqual(build_bench_command(*args, is_warmup=True), build_bench_command(*args))
+
+    def test_router_only_changes_sglang_request_port(self):
+        with patch.object(config, "SGLANG_ROUTER_PORT", "30001"):
+            self.assertEqual(self.value(self.build("sglang"), "--port"), "30001")
+            self.assertEqual(self.value(self.build("vllm"), "--port"), "30000")
+            with patch.object(bench_tools, "open_service_url", side_effect=TimeoutError) as get:
+                bench_tools._request_text("/server_info")
+                self.assertEqual(get.call_args.args[0].full_url, "http://127.0.0.1:30000/server_info")
+            with patch("bench_core.bench_tools.http.client.HTTPConnection") as connect:
+                conn = connect.return_value
+                conn.getresponse.return_value.status = 200
+                conn.getresponse.return_value.read.return_value = b"Cache flushed."
+                bench_tools.flush_sglang_cache()
+                self.assertEqual(connect.call_args.args, ("127.0.0.1", 30000))
+
     def test_sglang_gsp_does_not_silently_change_total_requests(self):
         with self.assertRaisesRegex(ValueError, "请求数 12.*num_prefixes=5"):
             self.build("sglang", "prefix_repetition", num_prefixes=5)
@@ -243,7 +278,7 @@ class BenchToolsTest(unittest.TestCase):
             self.assertEqual(runtime.selection, "fallback")
 
     def test_probe_passes_timeout_and_network_failure_is_optional(self):
-        with patch.object(bench_tools.urllib.request, "urlopen", side_effect=TimeoutError) as request:
+        with patch.object(bench_tools, "open_service_url", side_effect=TimeoutError) as request:
             self.assertIsNone(bench_tools._request_text("/metrics"))
         self.assertEqual(request.call_args.kwargs["timeout"], 3)
         self.assertEqual(request.call_args.args[0].full_url, "http://127.0.0.1:30000/metrics")

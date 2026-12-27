@@ -98,7 +98,7 @@ SGLang 使用显式 `--random-range-ratio 1` / `--gsp-range-ratio 1` 固定采�
 后缀长度为 `input_len − 前缀长度`。例如输入 1024、共享比例 90% 时，前缀 922、后缀 102。
 其他后端和 vLLM 仍分别向上取整。输出长度沿用 `output_len`。
 默认加入 `--gsp-ordered`，按组排列请求。并发 8 时，默认生成 8 组，每组 3 条，共 24 条。
-该参数只控制数据集排列，不指定服务端 DP。预热与正式轮使用相同命令，可能复用完整请求。
+该参数只控制数据集排列，不指定服务端 DP。原生 GSP 预热默认只发送公共前缀和 1 个问题 token，输出 16 个 token。
 动态组数的目录后缀为 `_npconcurrency`，逐点 CSV 记录实际组数，汇总表记录最优并发对应的组数。
 GSP 的每组请求数为 `num_prompts / num_prefixes`；无法整除时明确报配置错误。
 SGLang 内部预热固定为 `--warmup-requests 0`，预热统一由本工具的 `WARMUP_ROUNDS`
@@ -117,7 +117,21 @@ SGLang 内部预热固定为 `--warmup-requests 0`，预热统一由本工具的
 - 清空操作由脚本在重试循环外执行一次。预热和正式命令均不追加 `--flush-cache`，同一测试点失败重试时也不再清空。
 - 关闭预热、预热轮数为 0 或任一端是 vLLM 时不发送请求。仅指定客户端协议不足以确认服务端身份，识别失败时会保留缓存。
 - 服务端默认最多等待 60 秒空闲。若清空超时、被拒绝或未确认成功，该点记录错误并跳过，不写入成功结果。
-- 清空只隔离不同测试点的服务端 KV 缓存。客户端生成的数据集仍可复用，同一点预热与正式轮可能命中相同后缀。
+- 清空只隔离不同测试点的服务端 KV 缓存。客户端生成的数据集仍可复用。原生 GSP 使用同一个 seed 和相同的组数，先生成公共前缀再生成问题。短预热减少后缀重合，但不保证首个问题 token 一定不同。
+
+### 可选的同机 SGLang Router
+
+默认直连。对于一个原生服务暴露多个 DP 的部署，若 Router 已按 DP 注册并使用 `cache_aware`，可配置：
+
+```python
+HOST = "127.0.0.1"
+PORT = "30000"
+SGLANG_ROUTER_PORT = "30001"
+```
+
+预热和正式请求均走 Router。脚本自身的服务识别、清缓存和指标抓取仍访问 `PORT`。
+只有该端口对应的后端会被清空和采样，不适用于需要统一管理多个独立 Worker 的场景。
+缓存感知路由会受负载影响，不保证同一前缀始终落在同一 DP。
 
 ---
 
@@ -140,6 +154,9 @@ SGLang 内部预热固定为 `--warmup-requests 0`，预热统一由本工具的
 | `VLLM_BENCH_MODE` / `VLLM_PYTHON` | vLLM bench 启动方式（`auto` 优先 CLI、导入失败自动回退直调 / `cli` / `direct`）与直调回退使用的 Python | `"auto"` / `sys.executable` |
 | `SGLANG_PYTHON` / `SGLANG_BENCH_MODULE` | SGLang bench 使用的 Python 与模块入口 | `sys.executable` / `"sglang.bench_serving"` |
 | `SGLANG_CACHE_REPORT` | 请求 SGLang 原生缓存报告。客户端明确拒绝参数时告警并移除该选项重试 | `True` |
+| `SGLANG_ROUTER_PORT` | 同机 Router 请求端口，默认直连 | `None` |
+| `SGLANG_GSP_SEED` | 原生 GSP 预热与正式轮共用的随机种子 | `42` |
+| `SGLANG_GSP_WARMUP_QUESTION_LEN` / `SGLANG_GSP_WARMUP_OUTPUT_LEN` | 原生 GSP 预热问题和输出长度上限，设为 `None` 则沿用对应正式长度 | `1` / `16` |
 | `SGLANG_GSP_ORDERED` | 前缀数据集保留生成顺序 | `True` |
 | `SGLANG_REQUEST_REPORT` | 原生 /generate 请求级统计。识别到 DSPARK、EAGLE、NEXTN 或 MTP 时自动开启，True 强制开启，False 关闭 | `"auto"` |
 | `SGLANG_SPECULATIVE_NUM_DRAFT_TOKENS` / `SGLANG_SPECULATIVE_NUM_STEPS` | `Accept length:` 换算的手工兜底参数；优先使用服务端 `/server_info` 中的投机参数 | `None` / `None` |
@@ -153,7 +170,7 @@ SGLang 内部预热固定为 `--warmup-requests 0`，预热统一由本工具的
 | `PREFIX_REPETITION_PC_RATIO` 等                       | 前缀重复数据集全局默认参数（前缀占比 / 前缀数），可在`IO` 用例里用 `pc_ratio` / `num_prefixes` 按用例覆盖                                                             | `[0.5, 0.95]` / `"concurrency"`                           |
 | `SGLANG_FLUSH_CACHE_BEFORE_CASE` | 每个测试点首轮预热前清空一次 SGLang 服务端 KV 缓存 | `True` |
 | `SGLANG_FLUSH_CACHE_TIMEOUT` | 服务端等待空闲的秒数，客户端额外预留 5 秒 | `60` |
-| `ENABLE_DOUBLE_RUN`                                   | 是否开启预热：正式测试前先用相同命令预热若干轮                                                                                                                              | `True`                                  |
+| `ENABLE_DOUBLE_RUN`                                   | 是否开启预热：正式测试前先预热指定轮数                                                                                                                              | `True`                                  |
 | `WARMUP_ROUNDS` | 预热轮数（`ENABLE_DOUBLE_RUN=True` 时生效）；int 为所有数据集统一轮数，dict 按数据集指定（如 `{"random": 1, "prefix_repetition": 4}`）；用例级 `warmup_rounds` 可覆盖 | `{"random": 1, "prefix_repetition": 1}` |
 | `ENABLE_METRICS_SCRAPE` 等 | 是否从被测服务 `/metrics`（Prometheus）抓取指标，计算 prefix cache 命中率与投机采样接受率；`METRICS_SCRAPE_PATH` / `METRICS_SCRAPE_TIMEOUT` 控制路径与超时，`SPEC_RATE_SAMPLE_INTERVAL` 控制 SGLang 接受率测试中采样间隔（短窗口 Gauge，须稳态期间多次采样取平均）。**服务端要求**：vLLM 默认与 API 同端口暴露（需 `--enable-prefix-caching` 才有 cache 数据）；SGLang 需启动时加 `--enable-metrics` | `True` / `/metrics` / `5` / `5` |
 | `MAX_RETRIES` / `BENCH_MAX_ERRORS`                  | 失败重试次数 / 连续失败上限                                                                                                                                                 | `2` / `3`                             |

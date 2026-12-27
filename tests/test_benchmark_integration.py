@@ -141,8 +141,12 @@ class BenchmarkIntegrationTests(unittest.TestCase):
              patch.object(benchmark, "_run_subprocess", side_effect=bench_output) as run:
             runner.run_test_cases()
         self.assertEqual(run.call_count, 4)
-        for call, n in zip(run.call_args_list, (1, 1, 8, 8)):
+        for i, (call, n) in enumerate(zip(run.call_args_list, (1, 1, 8, 8))):
             cmd = call.args[0]
+            self.assertEqual(cmd[cmd.index("--seed")+1], "42")
+            self.assertEqual(cmd[cmd.index("--gsp-system-prompt-len")+1], "1024")
+            self.assertEqual(cmd[cmd.index("--gsp-question-len")+1], "1" if i % 2 == 0 else "1024")
+            self.assertEqual(cmd[cmd.index("--gsp-output-len")+1], "16" if i % 2 == 0 else "1024")
             for flag in ("--cache-report", "--gsp-ordered", "--tokenize-prompt"):
                 self.assertIn(flag, cmd)
             for flag, expected in (("--gsp-num-groups", n), ("--gsp-prompts-per-group", 3),

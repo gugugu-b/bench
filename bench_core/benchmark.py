@@ -47,6 +47,7 @@ from .bench_tools import (
     to_vllm_direct_command,
 )
 from .csv_io import write_to_csv
+from .network import bench_environment
 from .metrics import (
     _detect_backend,
     _spec_server_config,
@@ -88,6 +89,9 @@ def initialize_bench_runtime(runtime: BenchRuntime = None) -> BenchRuntime:
         launcher_info,
     )
     if _bench_runtime.tool == "sglang":
+        if config.SGLANG_ROUTER_PORT:
+            logging.info("SGLang Router 请求端口=%s，原生服务管理端口=%s",
+                         config.SGLANG_ROUTER_PORT, config.PORT)
         args = _spec_server_config(_bench_runtime.server_info)
         logging.info(
             "SGLang 服务端投机参数: algorithm=%s, num_draft_tokens=%s, num_steps=%s, topk=%s",
@@ -196,11 +200,12 @@ def save_perf_log_entry(input_len: int, output_len: int, concurrency: int, num_p
 
 
 def _build_bench_cmd(input_len: int, output_len: int, concurrency: int,
-                     dataset: str, num_prompts: int, pc_ratio: float, num_prefixes: config.PrefixCount):
+                     dataset: str, num_prompts: int, pc_ratio: float, num_prefixes: config.PrefixCount,
+                     *, is_warmup: bool = False):
     """通过工具适配层生成命令。"""
     return build_bench_command(
         get_bench_runtime(), input_len, output_len, concurrency,
-        dataset, num_prompts, pc_ratio, num_prefixes,
+        dataset, num_prompts, pc_ratio, num_prefixes, is_warmup=is_warmup,
     )
 
 
@@ -213,7 +218,7 @@ def _run_subprocess(cmd):
         stderr=subprocess.STDOUT,
         text=True,
         timeout=SUBPROCESS_TIMEOUT,
-        env={**os.environ, 'TERM': 'xterm'},  # 欺骗子进程使其认为有终端,强制输出完整表头
+        env=bench_environment(config.HOST),
     )
     return result.stdout
 
@@ -393,7 +398,7 @@ def run_benchmark_with_metrics(input_len: int, output_len: int, concurrency: int
                                dataset: str, num_prompts_ratio: float,
                                pc_ratio: float, num_prefixes: config.PrefixCount,
                                warmup_rounds: int = 1) -> Tuple[float, float, dict]:
-    """运行 benchmark,提取指标。ENABLE_DOUBLE_RUN 时先用相同命令预热 warmup_rounds 轮,再正式测试。"""
+    """运行 benchmark,提取指标。ENABLE_DOUBLE_RUN 时先预热 warmup_rounds 轮,再正式测试。"""
     global _bench_err_num
     num_prompts = compute_num_prompts(concurrency, num_prompts_ratio)
     context_suffix = prefix_context_tag(dataset, pc_ratio, num_prefixes)
@@ -403,14 +408,21 @@ def run_benchmark_with_metrics(input_len: int, output_len: int, concurrency: int
             for round_idx in range(1, warmup_rounds + 1):
                 # 每轮重新构造命令,保证首次 CLI 回退到直调模式后后续预热与正式轮直接复用。
                 cmd = _build_bench_cmd(input_len, output_len, concurrency, dataset, num_prompts,
-                                       pc_ratio, num_prefixes)
+                                       pc_ratio, num_prefixes, is_warmup=True)
+                warm_input, warm_output = input_len, output_len
+                if "--gsp-system-prompt-len" in cmd and "--tokenize-prompt" in cmd:
+                    prefix = int(cmd[cmd.index("--gsp-system-prompt-len") + 1])
+                    question = int(cmd[cmd.index("--gsp-question-len") + 1])
+                    warm_input = prefix + question
+                    warm_output = int(cmd[cmd.index("--gsp-output-len") + 1])
+                    logging.info("GSP 预热前缀=%d，问题=%d，seed=%s", prefix, question, config.SGLANG_GSP_SEED)
                 logging.info(
-                    f"开始预热测试 {round_idx}/{warmup_rounds} - 输入长度: {input_len}, "
-                    f"输出长度: {output_len}, 并发数: {concurrency}, "
+                    f"开始预热测试 {round_idx}/{warmup_rounds} - 输入长度: {warm_input}, "
+                    f"输出长度: {warm_output}, 并发数: {concurrency}, "
                     f"请求数: {num_prompts}, 数据集: {dataset}"
                 )
                 warmup_ttft, warmup_tpot, _ = _execute_test(
-                    cmd, input_len, output_len, concurrency, num_prompts, dataset,
+                    cmd, warm_input, warm_output, concurrency, num_prompts, dataset,
                     vllm_bench_result_file_name, sweep_results_file_name,
                     ttft_max, tpot_max, is_warmup=True, context_suffix=context_suffix,
                 )

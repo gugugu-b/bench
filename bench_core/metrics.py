@@ -7,6 +7,7 @@ import re
 import urllib.request
 
 from . import config
+from .network import open_service_url
 from .config import (
     INT_METRIC_KEYS,
     METRIC_PATTERNS,
@@ -237,7 +238,7 @@ def scrape_prometheus_metrics(host: str, port: int, path: str = "/metrics",
                               timeout: float = 5.0) -> dict:
     """GET http://host:port/path 并解析 Prometheus 文本格式;网络错误原样抛出,由调用方处理。"""
     url = f"http://{host}:{port}{path}"
-    with urllib.request.urlopen(url, timeout=timeout) as resp:
+    with open_service_url(urllib.request.Request(url), timeout=timeout) as resp:
         text = resp.read().decode("utf-8", errors="replace")
     return parse_prometheus_text(text)
 

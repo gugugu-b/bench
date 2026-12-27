@@ -12,6 +12,7 @@ import urllib.request
 from dataclasses import dataclass, field
 
 from . import config
+from .network import open_service_url
 from .metrics import MTP_ALGORITHMS, _spec_server_config
 
 
@@ -218,7 +219,7 @@ def _request_text(path: str):
     url = f"http://{config.HOST}:{config.PORT}{path}"
     request = urllib.request.Request(url, headers=_auth_headers())
     try:
-        with urllib.request.urlopen(request, timeout=config.BENCH_DETECT_TIMEOUT) as response:
+        with open_service_url(request, timeout=config.BENCH_DETECT_TIMEOUT) as response:
             return response.read().decode("utf-8", errors="replace")
     except (OSError, ValueError):
         return None
@@ -293,9 +294,18 @@ def resolve_bench_runtime() -> BenchRuntime:
     return _runtime(manual_tool, manual_engine, "fallback", info)
 
 
+def _warmup_limit(length: int, limit, setting: str) -> int:
+    if limit is None:
+        return length
+    if type(limit) is not int or limit < 1:
+        raise ValueError(f"{setting} 必须为正整数或 None")
+    return min(length, limit)
+
+
 def build_bench_command(runtime: BenchRuntime, input_len: int, output_len: int,
                         concurrency: int, dataset: str, num_prompts: int,
-                        pc_ratio: float, num_prefixes: config.PrefixCount) -> list:
+                        pc_ratio: float, num_prefixes: config.PrefixCount, *,
+                        is_warmup: bool = False) -> list:
     """生成命令;SGLang 内置预热关闭,由项目统一执行外部预热轮。"""
     tool = _tool_name(runtime.tool)
     selected_dataset = actual_dataset(dataset, tool)
@@ -342,7 +352,7 @@ def build_bench_command(runtime: BenchRuntime, input_len: int, output_len: int,
     command = [
         config.SGLANG_PYTHON, "-m", config.SGLANG_BENCH_MODULE,
         "--host", config.HOST,
-        "--port", str(config.PORT),
+        "--port", str(config.SGLANG_ROUTER_PORT or config.PORT),
         "--backend", config.SGLANG_BACKEND,
         "--served-model-name", config.SERVED_MODEL_NAME,
         "--model", config.MODEL,
@@ -379,7 +389,13 @@ def build_bench_command(runtime: BenchRuntime, input_len: int, output_len: int,
         if config.SGLANG_GSP_ORDERED:
             command.append("--gsp-ordered")
         if tokenize_gsp:
-            command.append("--tokenize-prompt")
+            # GSP 先生成所有组的公共前缀，再生成问题，缩短问题不改变前缀随机序列。
+            command += ["--tokenize-prompt", "--seed", str(config.SGLANG_GSP_SEED)]
+            if is_warmup:
+                suffix_len = _warmup_limit(suffix_len, config.SGLANG_GSP_WARMUP_QUESTION_LEN,
+                                           "SGLANG_GSP_WARMUP_QUESTION_LEN")
+                output_len = _warmup_limit(output_len, config.SGLANG_GSP_WARMUP_OUTPUT_LEN,
+                                           "SGLANG_GSP_WARMUP_OUTPUT_LEN")
         command += [
             "--gsp-num-groups", str(num_prefixes),
             "--gsp-prompts-per-group", str(num_prompts // num_prefixes),
