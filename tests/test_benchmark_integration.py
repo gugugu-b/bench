@@ -94,8 +94,8 @@ class BenchmarkIntegrationTests(unittest.TestCase):
             cmd = call.args[0]
             for flag in ("--cache-report", "--gsp-ordered", "--tokenize-prompt"):
                 self.assertIn(flag, cmd)
-            for flag, expected in (("--gsp-num-groups", n), ("--gsp-prompts-per-group", 2),
-                                   ("--max-concurrency", n), ("--num-prompts", 2*n)):
+            for flag, expected in (("--gsp-num-groups", n), ("--gsp-prompts-per-group", 3),
+                                   ("--max-concurrency", n), ("--num-prompts", 3*n)):
                 self.assertEqual(cmd[cmd.index(flag)+1], str(expected))
         for pattern in ("point_metrics-*.csv", "import_all_perf.csv", "summary_*.csv", "best_metrics_*.csv"):
             rows = self.read_csv(next(self.root.rglob(pattern)))
@@ -198,7 +198,7 @@ Bench cache tokens: 3072/12288 requests=12
     def test_dataset_prompt_ratios_and_case_override(self):
         for datasets in (["random", "prefix_repetition"], ["random-ids", "generated-shared-prefix"]):
             case = dict(input_len=1024, output_len=1024, concurrency=[8], datasets=datasets, pc_ratio=0.5)
-            for override, expected in ((None, [24, 16]), (4, [32, 32])):
+            for override, expected in ((None, [24, 24]), (4, [32, 32])):
                 case["num_prompts_ratio"] = override
                 counts = [config.compute_num_prompts(8, c["num_prompts_ratio"])
                           for c in config.expand_cases([case])]

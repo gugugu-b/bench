@@ -95,7 +95,7 @@ SGLang 使用显式 `--random-range-ratio 1` / `--gsp-range-ratio 1` 固定采�
 共享前缀组数沿用 `num_prefixes`（默认 `"concurrency"`，每个并发点按当前并发数分组），前缀长度为 `ceil(input_len × pc_ratio)`，
 后缀长度为 `input_len − 前缀长度`。例如输入 1024、共享比例 90% 时，前缀 922、后缀 102。
 其他后端和 vLLM 仍分别向上取整。输出长度沿用 `output_len`。
-默认加入 `--gsp-ordered`，按组排列请求。并发 8 时，默认生成 8 组，每组 2 条，共 16 条。
+默认加入 `--gsp-ordered`，按组排列请求。并发 8 时，默认生成 8 组，每组 3 条，共 24 条。
 该参数只控制数据集排列，不指定服务端 DP。预热与正式轮使用相同命令，可能复用完整请求。
 动态组数的目录后缀为 `_npconcurrency`，逐点 CSV 记录实际组数，汇总表记录最优并发对应的组数。
 GSP 的每组请求数为 `num_prompts / num_prefixes`；无法整除时明确报配置错误。
@@ -110,7 +110,7 @@ SGLang 内部预热固定为 `--warmup-requests 0`，预热统一由本工具的
 
 当前 `IO` 只运行共享前缀数据集，直连 `127.0.0.1:30000`。9 档输入长度分别测试 50% 和 95% 共享前缀，共 96 个正式测试点。
 如需同时测试随机数据集，将用例的 `datasets` 改为 `["random", "prefix_repetition"]`。
-以并发 8 为例，随机数据集每轮发送 24 个请求，共享前缀数据集每个比例每轮发送 16 个请求。
+以并发 8 为例，随机数据集每轮发送 24 个请求，共享前缀数据集每个比例每轮发送 24 个请求。
 共享比例描述请求的构造方式。实际命中率还受缓存页大小、DP 分流和预热数据复用影响。
 
 | 配置项                                                  | 含义                                                                                                                                                                        | 默认值                                    |
@@ -126,7 +126,7 @@ SGLang 内部预热固定为 `--warmup-requests 0`，预热统一由本工具的
 | `SGLANG_GSP_ORDERED` | 前缀数据集保留生成顺序 | `True` |
 | `SGLANG_REQUEST_REPORT` | 原生 /generate 请求级统计。识别到 DSPARK、EAGLE、NEXTN 或 MTP 时自动开启，True 强制开启，False 关闭 | `"auto"` |
 | `SGLANG_SPECULATIVE_NUM_DRAFT_TOKENS` / `SGLANG_SPECULATIVE_NUM_STEPS` | `Accept length:` 换算的手工兜底参数；优先使用服务端 `/server_info` 中的投机参数 | `None` / `None` |
-| `NUM_PROMPTS_RATIO` / `PREFIX_REPETITION_NUM_PROMPTS_RATIO` | 随机数据集 / 共享前缀数据集的默认请求数与并发数之比 | `3` / `2` |
+| `NUM_PROMPTS_RATIO` / `PREFIX_REPETITION_NUM_PROMPTS_RATIO` | 随机数据集 / 共享前缀数据集的默认请求数与并发数之比 | `3` / `3` |
 | `STOP_ON_BREACH`                                      | 某点未达标时是否提前结束本组合剩余并发点                                                                                                                                    | `False`                                 |
 | `DEFAULT_TTFT_MAX` / `DEFAULT_TPOT_MAX`             | 全局阈值默认值 (ms)                                                                                                                                                         | `3000` / `100`                        |
 | `TTFT_LABEL` / `TPOT_LABEL`                         | 判定用指标，可选 Mean / Median / P99                                                                                                                                        | `Mean`                                  |
@@ -147,7 +147,7 @@ SGLang 内部预热固定为 `--warmup-requests 0`，预热统一由本工具的
 | ------------------------------ | ---- | ------------------------------------------------------------------------------------------------------------------------------------ |
 | `input_len` / `output_len` | 是   | 输入 / 输出 token 长度                                                                                                               |
 | `concurrency`                | 是   | 该组合要跑的并发点列表（写单个 int 等价于`[int]`）                                                                                 |
-| `num_prompts_ratio`          | 否   | 「请求数 : 并发数」比例，默认随机数据集为 3 倍，共享前缀数据集为 2 倍                                                                             |
+| `num_prompts_ratio`          | 否   | 「请求数 : 并发数」比例，随机和共享前缀数据集均默认为 3 倍                                                                             |
 | `ttft_max` / `tpot_max`    | 否   | 该用例的阈值 (ms)，缺省用全局默认值                                                                                                  |
 | `pc_ratio`                   | 否   | 共享前缀场景下 prefix 在输入长度中的占比，缺省用全局 `PREFIX_REPETITION_PC_RATIO`；可填单值 `0.9` 或列表 `[0.5, 0.95]`。每个比例单独测试并保存结果，随机数据集只跑一次 |
 | `num_prefixes`               | 否   | 共享前缀场景的前缀数（SGLang 为组数），可选固定正整数或 `"concurrency"`，缺省用全局 `PREFIX_REPETITION_NUM_PREFIXES` |
