@@ -54,6 +54,7 @@ class BenchmarkIntegrationTests(unittest.TestCase):
             ('os.getcwd', lambda: str(self.root)),
             ('bench_core.benchmark.PERF_LOG_DIR', str(self.root / 'bench' / 'perf_log')),
             ('bench_core.benchmark._bench_runtime', None),
+            ('bench_core.benchmark.flush_sglang_cache', unittest.mock.Mock()),
             ('bench_core.benchmark.ENABLE_DOUBLE_RUN', True),
             ('bench_core.runner.ENABLE_DOUBLE_RUN', True),
             ('bench_core.benchmark.POST_TEST_SLEEP', 0),
@@ -79,6 +80,56 @@ class BenchmarkIntegrationTests(unittest.TestCase):
                 ['python', '-m', 'sglang.bench_serving'], 16, 8, 1, 2, 'random',
                 'result.csv', 'sweep.csv', 3000, 100, '',
             )
+
+    def test_flush_once_before_multiple_warmups_and_retry(self):
+        benchmark.initialize_bench_runtime(BenchRuntime("sglang", "sglang", "auto"))
+        events = []
+        benchmark.flush_sglang_cache.side_effect = lambda: events.append("flush")
+
+        def warmup(*args, **kwargs):
+            self.assertTrue(kwargs["is_warmup"])
+            self.assertNotIn("--flush-cache", args[0])
+            events.append("warm")
+            return 1, 1, {}
+
+        def formal(*args, **kwargs):
+            self.assertNotIn("--flush-cache", args[0])
+            events.append("formal")
+            return (-1, -1, {}) if events.count("formal") == 1 else (1, 1, {})
+
+        with patch.object(benchmark, "_execute_test", side_effect=warmup), \
+             patch.object(benchmark, "_formal_test_with_scrape", side_effect=formal), \
+             self.assertLogs(level="WARNING"):
+            benchmark.run_benchmark_with_retry_and_metrics(
+                16, 8, 1, 3000, 100, "result.csv", "sweep.csv", "random", 3, 0.5, 1,
+                warmup_rounds=2, retries=2)
+        self.assertEqual(events, ["flush", "warm", "warm", "formal", "warm", "warm", "formal"])
+
+    def test_skip_flush_without_warmup_or_confirmed_sglang_pair(self):
+        confirmed = BenchRuntime("sglang", "sglang", server_info={"internal_states": []})
+        for runtime, enabled, double, rounds in [
+            (confirmed, False, True, 1), (confirmed, True, False, 1), (confirmed, True, True, 0),
+            (BenchRuntime("vllm", "sglang"), True, True, 1),
+            (BenchRuntime("sglang", "vllm"), True, True, 1),
+            (BenchRuntime("sglang", "sglang"), True, True, 1),
+        ]:
+            with self.subTest(runtime=runtime, rounds=rounds), \
+                 patch.object(config, "SGLANG_FLUSH_CACHE_BEFORE_CASE", enabled), \
+                 patch.object(benchmark, "ENABLE_DOUBLE_RUN", double), \
+                 patch.object(benchmark, "_bench_runtime", runtime), patch.object(benchmark.logging, "warning"):
+                self.assertTrue(benchmark._prepare_point_cache(rounds, 16, 8, 1, "random", 0.5))
+                benchmark.flush_sglang_cache.assert_not_called()
+
+    def test_failed_flush_skips_point_without_retry(self):
+        benchmark.initialize_bench_runtime(BenchRuntime("sglang", "sglang", server_info={"internal_states": []}))
+        benchmark.flush_sglang_cache.side_effect = TimeoutError("timed out")
+        with patch.object(benchmark, "_run_subprocess") as run, self.assertLogs(level="ERROR"):
+            result = benchmark.run_benchmark_with_retry_and_metrics(
+                16, 8, 1, 3000, 100, "result.csv", "sweep.csv", "prefix_repetition", 3, 0.5, 1,
+                warmup_rounds=2, retries=3)
+        self.assertEqual(result, (-1, -1, {}))
+        benchmark.flush_sglang_cache.assert_called_once_with()
+        run.assert_not_called()
 
     def test_ordered_groups_follow_concurrency_in_warmup_and_exports(self):
         case = dict(input_len=2048, output_len=1024, concurrency=[1, 8],
@@ -238,6 +289,7 @@ Bench cache tokens: 3072/12288 requests=12
              patch.object(benchmark, '_run_subprocess', side_effect=execute):
             runner.run_test_cases()
         resolve.assert_called_once_with()
+        self.assertEqual(benchmark.flush_sglang_cache.call_count, 4)
         self.assertEqual(len(commands), 8)  # 2数据集 × 2并发点 × 预热/正式
         for cmd in commands:
             self.assertEqual(cmd[cmd.index('--warmup-requests') + 1], '0')

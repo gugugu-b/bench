@@ -1,5 +1,6 @@
 """Benchmark 执行 - 调用选定的压测工具,提取指标,写 CSV/perf_log。"""
 
+import http.client
 import logging
 import math
 import os
@@ -38,6 +39,7 @@ from .bench_tools import (
     actual_dataset,
     build_bench_command,
     can_fallback_vllm_cli,
+    flush_sglang_cache,
     resolve_bench_runtime,
     rejects_cache_report,
     rejects_gsp_tokenize_prompt,
@@ -443,6 +445,28 @@ def run_benchmark_with_metrics(input_len: int, output_len: int, concurrency: int
         raise BenchmarkError("请调整参数重新运行") from e
 
 
+def _prepare_point_cache(warmup_rounds, input_len, output_len, concurrency, dataset, pc_ratio):
+    """在重试循环外处理首轮预热。仅凭手工指定的请求协议不能确认服务端类型。"""
+    if not (config.SGLANG_FLUSH_CACHE_BEFORE_CASE and ENABLE_DOUBLE_RUN and warmup_rounds > 0):
+        return True
+    runtime = get_bench_runtime()
+    if runtime.tool != "sglang" or runtime.server_engine != "sglang":
+        return True
+    if not runtime.server_info and runtime.selection != "auto":
+        logging.warning("未确认 SGLang 服务端身份，跳过 /flush_cache，保留现有缓存")
+        return True
+
+    point = f"il={input_len} ol={output_len} 并发={concurrency} 数据集={dataset} pc={pc_ratio}"
+    logging.info("首轮预热前清空 SGLang KV 缓存 (%s)", point)
+    try:
+        flush_sglang_cache()
+    except (OSError, ValueError, RuntimeError, http.client.HTTPException) as e:
+        logging.error("POST /flush_cache 失败 (%s)，跳过该测试点，不重试清空: %s", point, e)
+        return False
+    logging.info("SGLang KV 缓存已清空 (%s)", point)
+    return True
+
+
 def run_benchmark_with_retry_and_metrics(input_len: int, output_len: int, concurrency: int,
                                          ttft_max: float, tpot_max: float,
                                          vllm_bench_result_file_name: str, sweep_results_file_name: str,
@@ -450,7 +474,9 @@ def run_benchmark_with_retry_and_metrics(input_len: int, output_len: int, concur
                                          pc_ratio: float, num_prefixes: config.PrefixCount,
                                          warmup_rounds: int = 1,
                                          retries: int = MAX_RETRIES) -> Tuple[float, float, dict]:
-    """运行测试,失败则重试,成功即返回。"""
+    """每个测试点只准备一次缓存，后续预热、正式轮和重试均不重复清空。"""
+    if not _prepare_point_cache(warmup_rounds, input_len, output_len, concurrency, dataset, pc_ratio):
+        return -1, -1, {}
     ttft, tpot, metrics = run_benchmark_with_metrics(
         input_len, output_len, concurrency, ttft_max, tpot_max,
         vllm_bench_result_file_name, sweep_results_file_name,

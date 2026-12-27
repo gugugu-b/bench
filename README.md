@@ -4,7 +4,7 @@
 > 在 TTFT / TPOT 阈值内找出**最大达标并发**。
 
 [![Python](https://img.shields.io/badge/Python-3.9%2B-blue)](https://www.python.org/)
-[![Version](https://img.shields.io/badge/Version-v1.5.1-blue)](CHANGELOG.md#v151---2026-12-27)
+[![Version](https://img.shields.io/badge/Version-v1.5.2-blue)](CHANGELOG.md#v152---2026-12-27)
 [![Status](https://img.shields.io/badge/Status-Active-success)](CHANGELOG.md)
 
 ---
@@ -33,6 +33,8 @@
 - 使用 SGLang bench 时，需要另行准备可运行 SGLang benchmark 模块的 Python 环境；其依赖和 Python 版本要求以安装的 SGLang 版本为准，本仓库不代为安装
 
 ### 跑起来
+
+**共享服务请先关闭清缓存。** 默认配置面向独占压测环境。使用 SGLang 客户端压测已识别的 SGLang 服务时，脚本会在每个测试点首次预热前清空服务端 KV 缓存。若有其他业务共用该服务，请先设置 `SGLANG_FLUSH_CACHE_BEFORE_CASE = False`。
 
 ```bash
 python run.py
@@ -100,7 +102,22 @@ SGLang 使用显式 `--random-range-ratio 1` / `--gsp-range-ratio 1` 固定采�
 动态组数的目录后缀为 `_npconcurrency`，逐点 CSV 记录实际组数，汇总表记录最优并发对应的组数。
 GSP 的每组请求数为 `num_prompts / num_prefixes`；无法整除时明确报配置错误。
 SGLang 内部预热固定为 `--warmup-requests 0`，预热统一由本工具的 `WARMUP_ROUNDS`
-控制，默认不清空服务端缓存。
+控制。
+
+### 每个测试点的缓存处理
+
+输入长度、输出长度、数据集、共享比例和并发数共同确定测试点。随机和共享前缀数据集都适用。
+当客户端与服务端均为 SGLang 且有预热时，默认顺序如下。
+
+```text
+并发 4    POST /flush_cache → 第 1 轮预热 → 后续预热 → 正式测试
+并发 8    POST /flush_cache → 第 1 轮预热 → 后续预热 → 正式测试
+```
+
+- 清空操作由脚本在重试循环外执行一次。预热和正式命令均不追加 `--flush-cache`，同一测试点失败重试时也不再清空。
+- 关闭预热、预热轮数为 0 或任一端是 vLLM 时不发送请求。仅指定客户端协议不足以确认服务端身份，识别失败时会保留缓存。
+- 服务端默认最多等待 60 秒空闲。若清空超时、被拒绝或未确认成功，该点记录错误并跳过，不写入成功结果。
+- 清空只隔离不同测试点的服务端 KV 缓存。客户端生成的数据集仍可复用，同一点预热与正式轮可能命中相同后缀。
 
 ---
 
@@ -134,6 +151,8 @@ SGLang 内部预热固定为 `--warmup-requests 0`，预热统一由本工具的
 | `TEMPERATURE`                                         | bench serve 采样温度（random / prefix_repetition 两种模式共用）                                                                                                             | `0`                                     |
 | `PERCENTILE_METRICS`                                  | vLLM bench `--percentile-metrics` 值，含 `e2el` 才会输出端到端时延统计；SGLang 从自身结果中的 E2E Latency 读取 | `ttft,tpot,itl,e2el` |
 | `PREFIX_REPETITION_PC_RATIO` 等                       | 前缀重复数据集全局默认参数（前缀占比 / 前缀数），可在`IO` 用例里用 `pc_ratio` / `num_prefixes` 按用例覆盖                                                             | `[0.5, 0.95]` / `"concurrency"`                           |
+| `SGLANG_FLUSH_CACHE_BEFORE_CASE` | 每个测试点首轮预热前清空一次 SGLang 服务端 KV 缓存 | `True` |
+| `SGLANG_FLUSH_CACHE_TIMEOUT` | 服务端等待空闲的秒数，客户端额外预留 5 秒 | `60` |
 | `ENABLE_DOUBLE_RUN`                                   | 是否开启预热：正式测试前先用相同命令预热若干轮                                                                                                                              | `True`                                  |
 | `WARMUP_ROUNDS` | 预热轮数（`ENABLE_DOUBLE_RUN=True` 时生效）；int 为所有数据集统一轮数，dict 按数据集指定（如 `{"random": 1, "prefix_repetition": 4}`）；用例级 `warmup_rounds` 可覆盖 | `{"random": 1, "prefix_repetition": 1}` |
 | `ENABLE_METRICS_SCRAPE` 等 | 是否从被测服务 `/metrics`（Prometheus）抓取指标，计算 prefix cache 命中率与投机采样接受率；`METRICS_SCRAPE_PATH` / `METRICS_SCRAPE_TIMEOUT` 控制路径与超时，`SPEC_RATE_SAMPLE_INTERVAL` 控制 SGLang 接受率测试中采样间隔（短窗口 Gauge，须稳态期间多次采样取平均）。**服务端要求**：vLLM 默认与 API 同端口暴露（需 `--enable-prefix-caching` 才有 cache 数据）；SGLang 需启动时加 `--enable-metrics` | `True` / `/metrics` / `5` / `5` |
@@ -295,6 +314,8 @@ bench/
 python3 -B -m unittest discover -s tests -v
 ```
 
+v1.5.2（2026-12-27）通过 81 项离线测试。使用本地 HTTP 模拟服务把预热轮数设为 2，覆盖 96 个默认测试点，记录到 96 次清缓存请求、192 次模拟预热和 96 次模拟正式测试。
+
 v1.5.1（2026-12-27）通过 77 项离线测试，并校验默认 96 个正式测试点的命令参数。
 验证覆盖动态分组、预热和正式轮命令、原生缓存报告优先级、旧客户端回退及 CSV 导出。
 
@@ -318,4 +339,4 @@ v1.4.0（2026-11-01）发布验证结果：
 
 ## 版本历史
 
-见 [CHANGELOG.md](CHANGELOG.md)。当前版本 **v1.5.1**，版本日期 **2026-12-27**。
+见 [CHANGELOG.md](CHANGELOG.md)。当前版本 **v1.5.2**，版本日期 **2026-12-27**。

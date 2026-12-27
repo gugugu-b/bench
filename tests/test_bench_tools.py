@@ -150,6 +150,28 @@ class BenchToolsTest(unittest.TestCase):
         request.assert_not_called()
         self.assertEqual(runtime, BenchRuntime("vllm"))
 
+    def test_flush_cache_posts_once_and_checks_response(self):
+        for status, body, ok in [
+            (200, b"Cache flushed.\nPlease check backend logs for more details.", True),
+            (200, b'{"success":true}', True), (200, b'{"success":false}', False),
+            (200, b"<html>login</html>", False), (400, b"busy", False), (307, b"", False),
+        ]:
+            with self.subTest(status=status, body=body), \
+                 patch.dict(os.environ, OPENAI_API_KEY="test"), \
+                 patch.object(config, "SGLANG_FLUSH_CACHE_TIMEOUT", 12), \
+                 patch("bench_core.bench_tools.http.client.HTTPConnection") as connect:
+                conn = connect.return_value
+                conn.getresponse.return_value.status = status
+                conn.getresponse.return_value.read.return_value = body
+                if ok:
+                    bench_tools.flush_sglang_cache()
+                else:
+                    with self.assertRaises(RuntimeError):
+                        bench_tools.flush_sglang_cache()
+                conn.request.assert_called_once_with("POST", "/flush_cache?timeout=12",
+                                                     headers={"Authorization": "Bearer test"})
+                conn.close.assert_called_once_with()
+
     def test_manual_sglang_reads_server_configuration(self):
         info = {"model_path": "/model", "internal_states": [], "speculative_num_draft_tokens": 4}
         with patch.object(config, "BENCH_TOOL", "sglang"), patch.object(

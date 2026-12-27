@@ -5,7 +5,7 @@ import sys
 from datetime import datetime
 from typing import Union
 
-VERSION = "v1.5.1"
+VERSION = "v1.5.2"
 
 # ============================================================
 # 1. 模型与被测服务
@@ -54,6 +54,9 @@ SGLANG_CACHE_REPORT = True  # 优先使用 SGLang 原生缓存报告
 TEMPERATURE = 0
 IGNORE_EOS = "--ignore-eos"
 
+# 仅限独占压测。客户端与服务端均为 SGLang 时，每个测试点首轮预热前清一次服务端 KV。
+SGLANG_FLUSH_CACHE_BEFORE_CASE = True
+SGLANG_FLUSH_CACHE_TIMEOUT = 60  # 服务端等待空闲的最长秒数
 ENABLE_DOUBLE_RUN = True    # 正式测试前使用相同命令预热
 WARMUP_ROUNDS = {"random": 1, "prefix_repetition": 1}  # 也可统一设为整数，0 表示不预热
 

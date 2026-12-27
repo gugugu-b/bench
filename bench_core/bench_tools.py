@@ -1,5 +1,6 @@
 """压测工具选择、服务端只读识别与命令构造。"""
 
+import http.client
 import json
 import logging
 import math
@@ -180,16 +181,42 @@ def actual_dataset(dataset: str, tool: str) -> str:
     return "random-ids" if family == "random" else "generated-shared-prefix"
 
 
-def _request_text(path: str):
-    """只读探测失败返回 None;不受 ENABLE_METRICS_SCRAPE 开关影响。"""
-    url = f"http://{config.HOST}:{config.PORT}{path}"
+def _auth_headers():
     headers = {}
     api_key = os.environ.get("OPENAI_API_KEY")
     if api_key:
         headers["Authorization"] = f"Bearer {api_key}"
     elif os.environ.get("API_KEY"):
         headers["Authorization"] = os.environ["API_KEY"]
-    request = urllib.request.Request(url, headers=headers)
+    return headers
+
+
+def flush_sglang_cache():
+    """直接向已识别的服务发送一次 POST，不跟随重定向或自动重试。"""
+    timeout = config.SGLANG_FLUSH_CACHE_TIMEOUT
+    conn = http.client.HTTPConnection(config.HOST, int(config.PORT), timeout=timeout + 5)
+    try:
+        conn.request("POST", f"/flush_cache?timeout={timeout}", headers=_auth_headers())
+        response = conn.getresponse()
+        body = response.read().decode("utf-8", errors="replace").strip()
+        if response.status != 200:
+            raise RuntimeError(f"HTTP {response.status}: {body[:200]}")
+        # 原生服务返回 Cache flushed.，部分兼容服务使用 JSON。
+        if not body.startswith("Cache flushed"):
+            try:
+                result = json.loads(body)
+            except ValueError:
+                result = None
+            if not isinstance(result, dict) or result.get("success") is not True:
+                raise RuntimeError(f"未确认清空成功: {body[:200]}")
+    finally:
+        conn.close()
+
+
+def _request_text(path: str):
+    """只读探测失败返回 None;不受 ENABLE_METRICS_SCRAPE 开关影响。"""
+    url = f"http://{config.HOST}:{config.PORT}{path}"
+    request = urllib.request.Request(url, headers=_auth_headers())
     try:
         with urllib.request.urlopen(request, timeout=config.BENCH_DETECT_TIMEOUT) as response:
             return response.read().decode("utf-8", errors="replace")
